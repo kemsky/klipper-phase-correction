@@ -1,5 +1,4 @@
-# Unit tests for phase_correction/accel.py and the per motor accelerometer
-# setting (no klippy, no numpy):
+# Unit tests for phase_correction/accel.py (no klippy, no numpy):
 #   python3 -m unittest tests/test_accel.py
 import os
 import sys
@@ -8,7 +7,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _pc import load  # noqa: E402
 
-accel, settings = load("accel", "settings")
+accel = load("accel")
 PRESENT = ["adxl345 bed", "adxl345 toolhead"]
 
 
@@ -70,32 +69,6 @@ class Pick(unittest.TestCase):
     def test_motor_axis(self):
         self.assertEqual(accel.motor_axis([0.7071, 0.7071, 0]), "xy")
         self.assertEqual(accel.motor_axis([0, 1, 0]), "y")
-
-
-class MotorChipSetting(unittest.TestCase):
-    def test_validate(self):
-        v = settings.validate
-        self.assertEqual(v("motor_accel_chips",
-                           "stepper_y=adxl345  bed, stepper_x=adxl345"),
-                         {"stepper_x": "adxl345", "stepper_y": "adxl345 bed"})
-        self.assertEqual(v("motor_accel_chips",
-                           {"stepper_x": "auto", "stepper_y": None}), {})
-        # generic_cartesian names have a space (audit #28)
-        self.assertEqual(v("motor_accel_chips", {"stepper a0": "adxl345"}),
-                         {"stepper a0": "adxl345"})
-        for bad in ("stepper_x", {"bad=name": "adxl345"}, {"a,b": "x"}, [1]):
-            with self.assertRaises(settings.SettingsError):
-                v("motor_accel_chips", bad)
-        with self.assertRaises(settings.SettingsError):
-            v("motor_accel_chips", None)      # {} means "none"
-
-    def test_cfg_line(self):
-        self.assertEqual(settings.cfg_line("motor_accel_chips",
-                                           {"stepper_y": "adxl345 bed"}),
-                         "accel_chip_stepper_y: adxl345 bed")
-        self.assertEqual(settings.cfg_line("motor_accel_chips",
-                                           {"stepper a0": "adxl345"}),
-                         "accel_chip_stepper_a0: adxl345")
 
 
 if __name__ == "__main__":

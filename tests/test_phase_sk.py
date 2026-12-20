@@ -1,8 +1,11 @@
 # phase_sk.c (the step generation wrapper) built stand-alone against stub
-# headers (tests/csk) and driven through ctypes: the shift added to the
-# position, and no jump at the end of a very short move (audit of 0.12.2:
+# headers of the K1 series Klipper's layout (tests/csk) and driven through
+# ctypes: the shift added to the position, no jump at the end of a very
+# short move (audit of 0.12.2:
 # a move under 20 us returned the uncorrected position at its end).
-# Skipped without a C compiler.
+# Skipped without a C compiler, unless PC_TEST_HARNESS names a harness.so
+# built elsewhere: one built for the K1's CPU (tests/README.md, "On the
+# printer itself") runs these tests on the printer.
 import cmath
 import ctypes
 import math
@@ -18,17 +21,20 @@ sys.path.insert(0, HERE)
 from _pc import load  # noqa: E402
 
 models = load("models")
+PREBUILT = os.environ.get("PC_TEST_HARNESS")    # harness built elsewhere
 CC = shutil.which("cc") or shutil.which("gcc")
 K = 2 * math.pi / 0.8          # rad per motor mm (0.8 mm electrical period)
 MAG = 0.01                     # mm
 
 
 def build():
-    out = os.path.join(tempfile.mkdtemp(), "harness.so")
-    subprocess.run([CC, "-shared", "-fPIC", "-O2", "-Wall", "-o", out,
-                    "-I", os.path.join(HERE, "csk"),
-                    os.path.join(HERE, "csk", "harness.c"), "-lm"],
-                   check=True, capture_output=True, text=True)
+    out = PREBUILT
+    if not out:
+        out = os.path.join(tempfile.mkdtemp(), "harness.so")
+        subprocess.run([CC, "-shared", "-fPIC", "-O2", "-Wall", "-o", out,
+                        "-I", os.path.join(HERE, "csk"),
+                        os.path.join(HERE, "csk", "harness.c"), "-lm"],
+                       check=True, capture_output=True, text=True)
     lib = ctypes.CDLL(out)
     d = ctypes.c_double
     lib.phase_sk_alloc.restype = ctypes.c_void_p
@@ -53,7 +59,120 @@ def build():
     return lib
 
 
-@unittest.skipIf(CC is None, "no C compiler")
+class SkStruct(ctypes.Structure):
+    """struct stepper_kinematics as tests/csk/itersolve.h defines it."""
+    _fields_ = [("step_dist", ctypes.c_double), ("commanded_pos", ctypes.c_double),
+                ("sc", ctypes.c_void_p), ("last_flush_time", ctypes.c_double),
+                ("last_move_time", ctypes.c_double), ("tq", ctypes.c_void_p),
+                ("active_flags", ctypes.c_int),
+                ("gen_steps_pre_active", ctypes.c_double),
+                ("gen_steps_post_active", ctypes.c_double),
+                ("calc_position_cb", ctypes.c_void_p),
+                ("post_cb", ctypes.c_void_p)]
+
+
+def peek(lib, sk):
+    """(trap queue, step queue, step distance, commanded position, pre,
+    post) of a kinematics, read through phase_sk_peek."""
+    d = ctypes.c_double
+    tq, sc = ctypes.c_void_p(), ctypes.c_void_p()
+    dist, pos, pre, post = d(), d(), d(), d()
+    lib.phase_sk_peek.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 2 \
+        + [ctypes.c_void_p] * 4
+    lib.phase_sk_peek(sk, ctypes.byref(tq), ctypes.byref(sc),
+                      ctypes.byref(dist), ctypes.byref(pos),
+                      ctypes.byref(pre), ctypes.byref(post))
+    return (tq.value, sc.value, dist.value, pos.value, pre.value, post.value)
+
+
+def fields(sk):
+    """The struct behind a stepper_kinematics pointer, writable."""
+    return ctypes.cast(sk, ctypes.POINTER(SkStruct)).contents
+
+
+@unittest.skipIf(not CC and not PREBUILT, "no C compiler")
+class StateHandOver(unittest.TestCase):
+    """In the K1 series Klipper the wrapper IS the stepper's kinematics:
+    attach starts from the inner one's state, then klippy writes the step
+    queue, the step distance, the trap queue and the commanded position
+    onto the wrapper (and the step solver keeps the commanded position
+    there), while the active axes and the generation windows come from
+    the inner one (an input shaper changes them).  A stale inner commanded
+    position would make the next set_stepper_kinematics() offset the whole
+    difference at once ("Invalid sequence")."""
+
+    def setUp(self):
+        self.lib = lib = build()
+        self.sk = lib.phase_sk_alloc()
+        self.inner = fields(lib.harness_inner())
+        lib.phase_sk_attach(self.sk, lib.harness_inner())
+        self.w = fields(self.sk)
+        lib.phase_sk_detach.argtypes = [ctypes.c_void_p]
+        lib.phase_sk_adopt.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    def test_attach_takes_the_inner_state(self):
+        w = self.w
+        self.assertEqual((w.tq, w.sc, w.step_dist, w.commanded_pos),
+                         (0x1234, 0x5678, 0.01, 12.5))
+        self.assertEqual((w.gen_steps_pre_active, w.gen_steps_post_active),
+                         (0.25, 0.5 + self.lib.phase_sk_lookback()))
+        self.assertEqual((self.inner.commanded_pos, self.inner.tq),
+                         (12.5, 0x1234))       # nothing moved yet
+
+    def test_wrapper_state_flows_to_the_inner(self):
+        # klippy set these on the wrapper (it is the stepper's kinematics);
+        # the inner one still has the old values
+        w, inner = self.w, self.inner
+        w.step_dist, w.commanded_pos = 0.0125, 4321.5
+        w.tq, w.sc = 0x4321, 0x8765
+        w.last_flush_time, w.last_move_time = 7.5, 7.25
+        self.assertEqual(self.lib.phase_sk_presync(self.sk), 0)  # same windows
+        self.assertEqual((inner.step_dist, inner.commanded_pos,
+                          inner.tq, inner.sc), (0.0125, 4321.5, 0x4321, 0x8765))
+        self.assertEqual((inner.last_flush_time, inner.last_move_time),
+                         (7.5, 7.25))
+
+    def test_windows_and_axes_come_from_the_inner(self):
+        # an input shaper changes its windows at run time
+        self.inner.gen_steps_pre_active = 0.1
+        self.inner.gen_steps_post_active = 0.05
+        self.inner.active_flags = 3
+        self.assertEqual(self.lib.phase_sk_presync(self.sk), 1)  # changed
+        w = self.w
+        self.assertAlmostEqual(w.gen_steps_pre_active, 0.1)
+        self.assertAlmostEqual(w.gen_steps_post_active,
+                               0.05 + self.lib.phase_sk_lookback())
+        self.assertEqual(w.active_flags, 3)
+        self.assertEqual(self.lib.phase_sk_presync(self.sk), 0)
+
+    def test_detach_hands_the_progress_back(self):
+        w, inner = self.w, self.inner
+        w.commanded_pos = 99.0
+        w.last_flush_time, w.last_move_time = 3.0, 2.5
+        self.lib.phase_sk_detach(self.sk)
+        self.assertEqual((inner.commanded_pos, inner.last_flush_time,
+                          inner.last_move_time), (99.0, 3.0, 2.5))
+        self.assertEqual(self.lib.phase_sk_presync(self.sk), 0)  # no inner
+
+    def test_adopt_keeps_the_wrapper_state(self):
+        # klippy put a new kinematics on the stepper (an input shaper
+        # update): a fresh object, at position 0 and no generation time.
+        # The wrapper knows where it is and hands that to the new inner.
+        w = self.w
+        w.commanded_pos, w.last_flush_time = 55.5, 9.0
+        fresh = SkStruct()
+        fresh.gen_steps_pre_active, fresh.gen_steps_post_active = 0.02, 0.2
+        ptr = ctypes.addressof(fresh)
+        self.lib.phase_sk_adopt(self.sk, ptr)
+        self.assertEqual((fresh.commanded_pos, fresh.last_flush_time,
+                          fresh.tq, fresh.sc, fresh.step_dist),
+                         (55.5, 9.0, 0x1234, 0x5678, 0.01))
+        self.assertEqual(peek(self.lib, self.sk)[4:],
+                         (0.02, 0.2 + self.lib.phase_sk_lookback()))
+        self.assertEqual((w.commanded_pos, w.last_flush_time), (55.5, 9.0))
+
+
+@unittest.skipIf(not CC and not PREBUILT, "no C compiler")
 class PhaseSk(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -77,17 +196,10 @@ class PhaseSk(unittest.TestCase):
         return MAG * math.sin(K * p + 0.3)
 
     def test_peek_reads_inner_without_writing(self):
-        # audit #27: the ABI check reads the firmware's struct through this
+        # the layout check reads the firmware's struct through this
         # build's layout before attach writes anything
-        lib, d = self.lib, ctypes.c_double
-        tq = ctypes.c_void_p()
-        pos, pre, post = d(), d(), d()
-        lib.phase_sk_peek.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
-        lib.phase_sk_peek(lib.harness_inner(), ctypes.byref(tq),
-                          ctypes.byref(pos), ctypes.byref(pre),
-                          ctypes.byref(post))
-        self.assertEqual((tq.value, pos.value, pre.value, post.value),
-                         (0x1234, 12.5, 0.25, 0.5))
+        self.assertEqual(peek(self.lib, self.lib.harness_inner()),
+                         (0x1234, 0x5678, 0.01, 12.5, 0.25, 0.5))
 
     def test_shift_in_a_long_move(self):
         for t in (0.0, 0.00001, 0.001, 0.05, 0.1):
@@ -128,7 +240,7 @@ class PhaseSk(unittest.TestCase):
 USTEP256 = 0.04 / 256.0        # mm: a 256-microstep step on a 0.8 mm period
 
 
-@unittest.skipIf(CC is None, "no C compiler")
+@unittest.skipIf(not CC and not PREBUILT, "no C compiler")
 class QueuedMoves(unittest.TestCase):
     """Issue #9: moves linked in a queue like Klipper's trapq.  The velocity
     window must be the same on both sides of every junction, and a cruise
@@ -257,11 +369,10 @@ class QueuedMoves(unittest.TestCase):
     def test_presync_extends_post_active(self):
         lib, d = self.lib, ctypes.c_double
         tq, pos, pre, post = ctypes.c_void_p(), d(), d(), d()
-        lib.phase_sk_peek.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
-        lib.phase_sk_peek(self.sk, ctypes.byref(tq), ctypes.byref(pos),
-                          ctypes.byref(pre), ctypes.byref(post))
-        self.assertAlmostEqual(post.value, 0.5 + lib.phase_sk_lookback())
-        self.assertEqual(pre.value, 0.25)
+        tq, sc, dist, pos, pre, post = peek(self.lib, self.sk)
+        self.assertEqual((tq, sc, dist, pos, pre),
+                         (0x1234, 0x5678, 0.01, 12.5, 0.25))
+        self.assertAlmostEqual(post, 0.5 + lib.phase_sk_lookback())
         self.assertEqual(lib.phase_sk_presync(self.sk), 0)   # no creep
 
 if __name__ == "__main__":

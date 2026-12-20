@@ -60,11 +60,15 @@
 # Only a severe backlog still raises it; the measurement then gets a
 # warning with the tolerance it ran at.
 #
+# On the K1 series the MCUs sit on 230400 baud UART lines (about 21 KB/s,
+# 17.6 KB/s budget), so the guard coarsens the compression regularly while
+# printing fast: the correction is then complete only below the speed where
+# the corrected step data fits (README, Link budget).
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 import math
 
-from .links import trouble
 
 WINDOW = 0.5            # s of print time between checks
 GAP = 3 * WINDOW        # longer without a check (idle, no flushes): the
@@ -495,21 +499,11 @@ class LinkGuard:
             return {}
 
     def error_for(self, st):
-        """Tolerance of a corrected stepper: its link's, and for a motor
-        group across links the coarsest of them (a group is corrected as a
-        whole)."""
+        """Tolerance of a corrected stepper: its link's."""
         err = self.pc.compression_error
-        try:
-            names = self.pc.group_of(st.name)
-        except Exception:
-            names = [st.name]
-        for n in names:
-            other = self.pc.steppers.get(n)
-            if other is None:
-                continue
-            g = self.of_mcu.get(other.stepper.get_mcu().get_name())
-            if g is not None and g.failed is None:
-                err = max(err, g.error)
+        g = self.of_mcu.get(st.stepper.get_mcu().get_name())
+        if g is not None and g.failed is None:
+            err = max(err, g.error)
         return err
 
     def apply(self):
@@ -575,9 +569,8 @@ class LinkGuard:
                     "phase_correction: advice: the link '%s' (%s) cannot "
                     "carry the full correction (%s); step compression "
                     "coarsened to %.1f us instead of a 'Timer too close' "
-                    "shutdown. The print continues. %s"
-                    % (name, g.kind, reason, new * 1e6,
-                       trouble("link-cannot-carry-the-full-correction")))
+                    "shutdown. The print continues."
+                    % (name, g.kind, reason, new * 1e6))
 
     def status(self):
         return {n: g.status() for n, g in self.guards.items()}

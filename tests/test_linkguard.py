@@ -448,17 +448,13 @@ class FakePC:
     compression_error = 2e-6
     max_compression_error = 25e-6
 
-    def __init__(self, mcus, sections, steppers, groups, debugoutput=None):
+    def __init__(self, mcus, sections, steppers, debugoutput=None):
         self.printer = FakePrinter(mcus, debugoutput)
         self.sections = sections
         self.steppers = {st.name: st for st in steppers}
-        self.groups = groups
 
     def mcu_section(self, name):
         return self.sections.get(name, {})
-
-    def group_of(self, name):
-        return next(g for g in self.groups if name in g)
 
     def notify(self, msg):
         pass
@@ -480,9 +476,7 @@ def printer(budget=None, debugoutput=None):
            FakeStepper(name="stepper_z", mcu=zb),
            FakeStepper(name="stepper_z1", mcu=bridge),
            FakeStepper(name="extruder", mcu=ua)]
-    pc = FakePC([bridge, head, zb, ua], sections, sts,
-                [["stepper_x"], ["stepper_y"], ["stepper_z", "stepper_z1"],
-                 ["extruder"]], debugoutput)
+    pc = FakePC([bridge, head, zb, ua], sections, sts, debugoutput)
     guard = lg.LinkGuard(pc, budget)
     guard.setup()
     return pc, guard
@@ -534,14 +528,16 @@ class TestLinks(unittest.TestCase):
         self.assertAlmostEqual(g.rate, 18000.0)
         self.assertGreater(g.error, 2e-6)
 
-    def test_group_across_links_gets_coarsest(self):
+    def test_each_link_its_own_tolerance(self):
+        # no motor groups in the K1 edition: every corrected stepper gets
+        # the tolerance of its own link (z1 on the bridge stays at 2 us)
         pc, guard = printer()
         guard.guards["can0"].error = 6e-6
         guard.apply()
         z = pc.steppers["stepper_z"]
         z1 = pc.steppers["stepper_z1"]         # on the bridge
         self.assertEqual(z.errors[-1], 6e-6)
-        self.assertEqual(z1.errors[-1], 6e-6)
+        self.assertEqual(z1.errors[-1], 2e-6)
         self.assertEqual(pc.steppers["stepper_x"].errors[-1], 2e-6)
 
     def test_failure_isolated(self):

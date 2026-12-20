@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _pc import load  # noqa: E402
 
-profiles, _, _, tables = load("profiles", "models", "groups", "tables")
+tables = load("tables")
 
 HS = [1, 2, 4, 8]
 FP = {"step_dist": 0.0125, "mres": 2}
@@ -85,29 +85,6 @@ class TableStoreTest(unittest.TestCase):
         self.assertEqual(s.provenance["x"], {"fingerprint": FP,
                                              "model": "table",
                                              "adopted": "now"})
-
-
-class RefitInputTest(unittest.TestCase):
-    def test_rejects_non_reports(self):
-        s = store()
-        for bad in ([], {"type": "verify"}, {"steppers": {}},
-                    {"type": "calibration", "schema": 1, "steppers": {}}):
-            with self.assertRaises(profiles.ProfileError):
-                tables.refit(s, bad, "table", ["x"])
-
-    def test_malformed_report(self):
-        with self.assertRaises(profiles.ProfileError):
-            tables.refit(store(), {
-                "type": "calibration", "schema": 3, "harmonics": HS,
-                "steppers": {"x": {"speeds": [20], "report": "garbage"}}},
-                "table", ["x"])
-
-    def test_no_accepted_point(self):
-        with self.assertRaises(profiles.ProfileError):
-            tables.refit(store(), {
-                "type": "calibration", "schema": 3, "harmonics": HS,
-                "steppers": {"x": {"speeds": [], "report": []}}},
-                "table", ["x"])
 
 
 if __name__ == "__main__":

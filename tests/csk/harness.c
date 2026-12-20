@@ -9,7 +9,8 @@ lin_pos(struct stepper_kinematics *sk, struct move *m, double t)
 }
 
 static struct stepper_kinematics inner = {
-    .calc_position_cb = lin_pos, .commanded_pos = 12.5,
+    .calc_position_cb = lin_pos, .commanded_pos = 12.5, .step_dist = 0.01,
+    .sc = (struct stepcompress *)0x5678,
     .gen_steps_pre_active = 0.25, .gen_steps_post_active = 0.5,
     .tq = (struct trapq *)0x1234};
 

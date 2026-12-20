@@ -1,17 +1,14 @@
-"""CALIBRATE GAPS=1 (default) and SPEEDS=suggested.
-
-GAPS=1: after the main pass the speeds the interval check suggests
-(models.interval_checks: "the correction changes fast between ...") are
-measured in the same run, one round.  SPEEDS=suggested (with MERGE=1)
-takes them from the previous calibration report instead.
+"""CALIBRATE GAPS=1 (default): after the main pass the speeds the interval
+check suggests (models.interval_checks: "the correction changes fast
+between ...") are measured in the same run, one round.
 
 The choice of the speeds is tested on models.py alone; with numpy the real
-calibrate_motor() runs on the linear plant of test_merge.py, whose error
-turns with the speed fast enough to be flagged.
+calibrate_motor() runs on a linear plant (run_at replaced, see make()
+below) whose error turns with the speed fast enough to be flagged.
 
     python -m unittest discover tests
 """
-import json
+import cmath
 import os
 import sys
 import tempfile
@@ -19,11 +16,16 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _pc import load  # noqa: E402
-import test_merge as tm  # noqa: E402
 
-models, speeds, merge = load("models", "speeds", "merge")
-np = tm.np
-HS, PERIOD, FP = tm.HS, tm.PERIOD, tm.FP
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+models, speeds = load("models", "speeds")
+if np is not None:
+    calibrate = load("calibrate")
+
 TURN = 0.03         # rad per mm/s: 69 deg between speeds 40 mm/s apart
 
 
@@ -92,9 +94,6 @@ class Speeds(unittest.TestCase):
                      (20.5, 25.5), (199, 240)):
             (v,) = one(a, b)
             self.assertTrue(a < v < b)
-            p = merge.plan([a, b], [v])
-            self.assertEqual((p["kept"], p["replaced"], p["added"]),
-                             ([a, b], [], [v]), (a, b))
 
     def test_huge_speeds_do_not_overflow(self):
         # (a + b) / 2 of two finite speeds was inf, round(inf) an
@@ -190,9 +189,103 @@ class Speeds(unittest.TestCase):
 # are flagged.  20 (16 um, 4.8 um): that interval is flagged as well.
 RESP = 6.0
 
+# the calibration itself ------------------------------------------------------
+# A Calibration before its setup on a linear plant: run_at is replaced,
+# nothing moves.  (Was in test_merge.py, a test of MERGE=1.)
+HS = [1, 2, 4, 8]
+PERIOD = 0.8
+FP = {"driver": "tmc5160", "run_current": 1.2, "wavetable": "default"}
+
+
+class M:
+    """A measure.Motor as far as the calibration reads it."""
+    name, label, period = "stepper_x", "stepper_x", PERIOD
+    chip_name = "adxl345"
+
+    def measurable(self, h, v):
+        return True
+
+
+class Stepper:
+    fp = FP
+
+    def fingerprint(self):
+        return dict(self.fp)
+
+
+class Store:
+    def __init__(self):
+        self.provenance = {}
+        self.cleared = []
+
+    def set_constant(self, name, cs):
+        pass
+
+    def clear(self, name):
+        self.cleared.append(name)
+
+    def has(self, name=None):
+        return bool(self.provenance.get(name))
+
+
+class Pc:
+    def __init__(self):
+        self.store = Store()
+        self.profile_problems = {}
+        self.results_dir = None
+        self.steppers = {"stepper_x": Stepper()}
+
+    def idle(self):
+        pass
+
+    def check_profile(self):
+        pass
+
+
+class Gcmd:
+    error = RuntimeError
+
+    def __init__(self, **params):
+        self.params = params
+
+    def get(self, key, default=None):
+        return self.params.get(key, default)
+
+
+def make(results_dir, gain=1.0, turn=0.004, resp=1.0, **params):
+    """A Calibration on a linear plant whose error turns with the speed
+    (turn: rad per mm/s); gain: the error's size (another day's motor);
+    resp: the size of the response (vibration at stake)."""
+    cal = calibrate.Calibration.__new__(calibrate.Calibration)
+    cal.pc, cal.hs = Pc(), list(HS)
+    cal.gap_points = {}          # what __init__ gives it
+    cal.gcmd = Gcmd(**params)
+    cal.model = "table"
+    cal.motors, cal.leaders = {"stepper_x": M()}, ["stepper_x"]
+    cal.pc.results_dir = results_dir
+    cal.lines = []
+    cal.info = cal.lines.append
+    cal.progress = lambda *a, **k: None
+    cal.progress_step = lambda *a, **k: None
+    rng = np.random.RandomState(3)
+    err = {h: cmath.rect(0.004 + 0.006 * rng.random_sample(), 6.28 * rng.random_sample())
+           for h in HS}
+    G = {h: resp * cmath.rect(3000 + 2000 * rng.random_sample(),
+                              6.28 * rng.random_sample()) for h in HS}
+
+    def run_at(m, v, sgn, delta, cs, active, kind=None):
+        return {h: G[h] * (gain * err[h] * cmath.rect(1.0, turn * v * sgn)
+                           + cs.get(h, 0j)) for h in HS}, 1e-3
+    cal.run_at = run_at
+    return cal
+
+
+def plan_of(vs):
+    return [(v, 10.0) for v in vs]
+
 
 def gappy(d, resp=RESP, **kw):
-    cal = tm.make(d, turn=TURN, resp=resp, **kw)
+    cal = make(d, turn=TURN, resp=resp, **kw)
     cal.gaps = True
     cal.plan = lambda m, v: (10.0, None)
     return cal
@@ -206,7 +299,7 @@ class Gaps(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cal = gappy(d)
             cal.p_total = 8
-            tabs, rows, notes = cal.calibrate_motor(tm.M(), tm.plan_of(
+            tabs, rows, notes = cal.calibrate_motor(M(), plan_of(
                 self.VS))
         # 40-80 and 80-120 turn 69 deg (H1 / H2 are flagged from 45)
         self.assertEqual(cal.gap_points, {"stepper_x": [60.0, 100.0]})
@@ -216,7 +309,7 @@ class Gaps(unittest.TestCase):
         self.assertIn("[12/12] 100 mm/s", cal.lines[-1])
         speeds_all = [20.0, 40.0, 60.0, 80.0, 100.0, 120.0]
         self.assertEqual(cal.plan_speeds(
-            "stepper_x", {"stepper_x": tm.plan_of(self.VS)}), speeds_all)
+            "stepper_x", {"stepper_x": plan_of(self.VS)}), speeds_all)
         self.assertEqual(sorted(set(x["speed"] for x in rows)), speeds_all)
         for x in rows:
             self.assertEqual(x.get("gap", False),
@@ -237,16 +330,16 @@ class Gaps(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cal = gappy(d)
             cal.gaps = False
-            tabs, rows, _ = cal.calibrate_motor(tm.M(), tm.plan_of(self.VS))
+            tabs, rows, _ = cal.calibrate_motor(M(), plan_of(self.VS))
         self.assertEqual(cal.gap_points, {"stepper_x": []})
         self.assertEqual([p[0] for p in tabs[(1, 1)]], self.VS)
         self.assertTrue(models.interval_checks(rows, PERIOD)["intervals"])
 
     def test_nothing_flagged(self):
         with tempfile.TemporaryDirectory() as d:
-            cal = tm.make(d, resp=20.0)
+            cal = make(d, resp=20.0)
             cal.gaps = True
-            tabs, rows, _ = cal.calibrate_motor(tm.M(), tm.plan_of(self.VS))
+            tabs, rows, _ = cal.calibrate_motor(M(), plan_of(self.VS))
         self.assertEqual(cal.gap_points, {"stepper_x": []})
         self.assertEqual(len(rows), 4 * 2 * len(HS))
 
@@ -256,7 +349,7 @@ class Gaps(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cal = gappy(d, resp=20.0)
             cal.gaps = False
-            _, rows, _ = cal.calibrate_motor(tm.M(), tm.plan_of(self.VS))
+            _, rows, _ = cal.calibrate_motor(M(), plan_of(self.VS))
             chk = models.interval_checks(rows, PERIOD)
             got = {(x["h"], x["from"], x["to"]): x for x in chk["intervals"]
                    if x["dir"] > 0}
@@ -267,13 +360,13 @@ class Gaps(unittest.TestCase):
             # the largest expected error goes first
             self.assertEqual(models.interval_mids(chk, 1), [30.0])
             cal = gappy(d, resp=20.0)
-            cal.calibrate_motor(tm.M(), tm.plan_of(self.VS))
+            cal.calibrate_motor(M(), plan_of(self.VS))
             self.assertEqual(cal.gap_points,
                              {"stepper_x": [30.0, 60.0, 100.0]})
             # the same motor with less vibration: not that interval
             cal = gappy(d)
             cal.gaps = False
-            _, rows, _ = cal.calibrate_motor(tm.M(), tm.plan_of(self.VS))
+            _, rows, _ = cal.calibrate_motor(M(), plan_of(self.VS))
             self.assertEqual(sorted(set(
                 (x["from"], x["to"]) for x in models.interval_checks(
                     rows, PERIOD)["intervals"])),
@@ -285,7 +378,7 @@ class Gaps(unittest.TestCase):
             cal = gappy(d)
             cal.plan = lambda m, v: (None, "toolhead speed 100 > 90") \
                 if v > 90 else (10.0, None)
-            cal.calibrate_motor(tm.M(), tm.plan_of(self.VS))
+            cal.calibrate_motor(M(), plan_of(self.VS))
         self.assertEqual(cal.gap_points, {"stepper_x": [60.0]})
         self.assertIn("stepper_x: 100 mm/s (between calibration speeds) "
                       "not measured - toolhead speed 100 > 90", cal.lines)
@@ -295,230 +388,9 @@ class Gaps(unittest.TestCase):
         vs = [20.0 + 4.0 * i for i in range(speeds.MAX_SPEEDS - 1)] + [240.0]
         with tempfile.TemporaryDirectory() as d:
             cal = gappy(d, resp=20.0)
-            _, rows, _ = cal.calibrate_motor(tm.M(), tm.plan_of(vs))
+            _, rows, _ = cal.calibrate_motor(M(), plan_of(vs))
         self.assertTrue(models.interval_checks(rows, PERIOD)["intervals"])
         self.assertEqual(cal.gap_points, {"stepper_x": []})
-
-    def test_with_merge(self):
-        # the gaps of the merged points: 40 is carried over, 80 measured
-        # now, 60 between them is added
-        with tempfile.TemporaryDirectory() as d:
-            cal = gappy(d)
-            cal.gaps = False
-            _, prior, _ = cal.calibrate_motor(tm.M(), tm.plan_of(
-                [20.0, 40.0]))
-            with open(os.path.join(d, "calibration-s1.json"), "w") as f:
-                json.dump(tm.report([20.0, 40.0], report=prior), f)
-            cal = gappy(d)
-            cal.pc.store.provenance["stepper_x"] = {
-                "source": "s1", "model": "table", "fingerprint": FP}
-            plan = tm.plan_of([80.0])
-            cal.merges = cal.load_merge({"stepper_x": plan})
-            tabs, rows, _ = cal.calibrate_motor(tm.M(), plan)
-        self.assertEqual(cal.gap_points, {"stepper_x": [60.0]})
-        self.assertEqual(cal.plan_speeds("stepper_x", {"stepper_x": plan}),
-                         [20.0, 40.0, 60.0, 80.0])
-        self.assertEqual(
-            cal.merge_report("stepper_x", {"stepper_x": plan})["speeds"],
-            [80.0])
-        by = {}
-        for x in rows:
-            by.setdefault(x["speed"], set()).add(
-                (x["carried"], x.get("gap", False)))
-        self.assertEqual(by, {20.0: {(True, False)}, 40.0: {(True, False)},
-                              60.0: {(False, True)}, 80.0: {(False, False)}})
-        ref, _ = merge.build("table", rows, [20.0, 40.0, 60.0, 80.0], FP,
-                             PERIOD, HS)
-        self.assertEqual(tabs, ref)
-        self.assertEqual([p[0] for p in tabs[(1, 1)]],
-                         [20.0, 40.0, 60.0, 80.0])
-
-
-# SPEEDS=suggested ------------------------------------------------------------
-def suggesting(d, reports):
-    """A Calibration before its setup (load_suggested runs in __init__);
-    reports: {stepper: intervals of its calibration report, None: no
-    report recorded, "missing": the file is gone}."""
-    cal = tm.calibrate.Calibration.__new__(tm.calibrate.Calibration)
-    cal.pc, cal.gcmd = tm.Pc(), tm.Gcmd()
-    cal.pc.results_dir = d
-    cal.lines = []
-    cal.info = cal.lines.append
-    cal.groups = [["stepper_x"], ["stepper_y", "stepper_y1"]]
-    cal.leaders = ["stepper_x", "stepper_y"]
-    cal.names = ["stepper_x", "stepper_y", "stepper_y1"]
-    for i, (n, ivs) in enumerate(sorted(reports.items())):
-        if ivs is None:
-            continue
-        cal.pc.store.provenance[n] = {"source": "s%d" % i}
-        if ivs == "missing":
-            continue
-        with open(os.path.join(d, "calibration-s%d.json" % i), "w") as f:
-            if ivs == "corrupt":
-                f.write("{\"steppers\": {")
-                continue
-            st = {} if isinstance(ivs, dict) and "report" in ivs or \
-                isinstance(ivs, dict) and "speeds" in ivs else None
-            if st is not None:
-                st, ivs = dict(ivs), ivs.pop("intervals", [])
-                st.pop("intervals", None)
-            chk = ivs if isinstance(ivs, dict) else {
-                "intervals": ivs, "dips": []}
-            # a whole report, as the calibration writes it: every selected
-            # motor's is checked in full (merge.entry_of)
-            vs = (st or {}).get("speeds", [20.0, 30.0, 200.0])
-            rep = tm.report(vs, session="s%d" % i, interval_checks=chk)
-            entry = rep["steppers"].pop("stepper_x")
-            entry.update(st or {})
-            rep["steppers"][n] = entry
-            json.dump(rep, f)
-    return cal
-
-
-@unittest.skipIf(np is None, "numpy needed")
-class Suggested(unittest.TestCase):
-    def test_per_motor(self):
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {
-                "stepper_x": [iv(75, 90, 0.5), iv(20, 30, 2.0)],
-                "stepper_y": [iv(100, 125, 0.3)]})
-            self.assertEqual(cal.load_suggested(), {
-                "stepper_x": [25.0, 82.0], "stepper_y": [112.0]})
-        self.assertEqual(cal.leaders, ["stepper_x", "stepper_y"])
-        self.assertEqual(cal.lines, [])
-
-    def test_the_speeds_of_the_note(self):
-        ivs = [iv(10 * i, 10 * i + 10, 0.1 * i) for i in range(2, 8)]
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {"stepper_x": ivs, "stepper_y": []})
-            got = cal.load_suggested()["stepper_x"]
-        self.assertEqual(got, [55.0, 65.0, 75.0])
-        self.assertTrue(models.interval_note("x", {
-            "intervals": ivs, "dips": []}).endswith("add 55,65,75 to "
-                                                    "SPEEDS="))
-
-    def test_motor_without_a_suggestion_is_left_out(self):
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {"stepper_x": [],
-                                 "stepper_y": [iv(100, 125, 0.3)]})
-            self.assertEqual(cal.load_suggested(), {"stepper_y": [112.0]})
-        self.assertEqual(cal.leaders, ["stepper_y"])
-        self.assertEqual(cal.groups, [["stepper_y", "stepper_y1"]])
-        self.assertEqual(cal.names, ["stepper_y", "stepper_y1"])
-        self.assertEqual(cal.lines, [
-            "SPEEDS=suggested: nothing for stepper_x (calibration-s0.json "
-            "flags no interval that a speed fits into) - not measured"])
-
-    def test_nothing_suggested(self):
-        with tempfile.TemporaryDirectory() as d:
-            # y: an interval too narrow for a speed in between
-            cal = suggesting(d, {"stepper_x": [],
-                                 "stepper_y": [iv(100, 108, 1.0)]})
-            with self.assertRaises(RuntimeError) as e:
-                cal.load_suggested()
-        msg = str(e.exception)
-        self.assertIn("SPEEDS=suggested: no speed is suggested for "
-                      "stepper_x (calibration-s0.json flags no interval "
-                      "that a speed fits into), stepper_y + stepper_y1 (",
-                      msg)
-        self.assertIn("SPEEDS=<list> MERGE=1", msg)
-        self.assertEqual(cal.leaders, ["stepper_x", "stepper_y"])
-
-    def refused(self, text, reports):
-        """One motor's report cannot be read: the whole command is
-        refused (before the setup: nothing has moved), the motor is not
-        dropped while the others start."""
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, reports)
-            with self.assertRaises(RuntimeError) as e:
-                cal.load_suggested()
-        self.assertIn("SPEEDS=suggested: no suggestions can be read for "
-                      + text, str(e.exception))
-        self.assertIn("Nothing was measured", str(e.exception))
-        self.assertEqual(cal.leaders, ["stepper_x", "stepper_y"])
-        self.assertEqual(cal.names, ["stepper_x", "stepper_y",
-                                     "stepper_y1"])
-
-    def test_unreadable_report_refuses_the_command(self):
-        good = [iv(75, 90, 0.5)]
-        self.refused("stepper_y + stepper_y1 (report calibration-s1.json "
-                     "not readable)", {"stepper_x": good,
-                                       "stepper_y": "missing"})
-        self.refused("stepper_y + stepper_y1 (report calibration-s1.json "
-                     "not readable)", {"stepper_x": good,
-                                       "stepper_y": "corrupt"})
-        self.refused("stepper_y + stepper_y1 (no calibration report "
-                     "recorded)", {"stepper_x": good, "stepper_y": None})
-        # readable JSON, unusable content
-        self.refused("stepper_x (report calibration-s0.json: it has no "
-                     "interval checks)", {"stepper_x": {"intervals": "x"},
-                                          "stepper_y": good})
-        self.refused("stepper_x (report calibration-s0.json: its points "
-                     "do not give tables (KeyError",
-                     {"stepper_x": {"intervals": [{"from": 1}]},
-                      "stepper_y": good})
-
-    def test_every_report_is_checked_in_full(self):
-        # Y's report suggests nothing, so Y would be left out - but its
-        # rows are gone / damaged: MERGE=1 could not use it, the command is
-        # refused instead of starting X
-        good = [iv(75, 90, 0.5)]
-        self.refused("stepper_y + stepper_y1 (report calibration-s1.json: "
-                     "it has no measured point)",
-                     {"stepper_x": good,
-                      "stepper_y": {"intervals": [], "report": []}})
-        rows = tm.rows_at([20.0, 30.0, 200.0])
-        del rows[2]["c"]
-        self.refused('stepper_y + stepper_y1 (report calibration-s1.json: '
-                     'row 3 (20 mm/s + H4): "c" is not a pair of numbers)',
-                     {"stepper_x": good,
-                      "stepper_y": {"intervals": [], "report": rows}})
-        self.refused('stepper_y + stepper_y1 (report calibration-s1.json: '
-                     '"fingerprints" of the report is not an object',
-                     {"stepper_x": good,
-                      "stepper_y": {"intervals": [], "report": rows[:2],
-                                    "fingerprints": 7}})
-
-    def test_stored_suggestions_are_checked_again(self):
-        # a stored list that is not safe (edited by hand, another version)
-        # is not followed: 104 on 100-108 would replace both ends
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {
-                "stepper_x": {"intervals": [iv(100, 108, 1.0),
-                                            iv(20, 30, 0.5)], "dips": [],
-                              "suggested": [104.0, 25.0, "a", -5, 300.0]},
-                "stepper_y": []})
-            self.assertEqual(cal.load_suggested(), {"stepper_x": [25.0]})
-
-    def test_full_plan_suggests_nothing(self):
-        vs = [10.0 * i for i in range(1, speeds.MAX_SPEEDS + 1)]
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {
-                "stepper_x": {"intervals": [iv(10, 20, 1.0)], "speeds": vs,
-                              "report": tm.rows_at(vs)},
-                "stepper_y": [iv(75, 90, 0.5)]})
-            self.assertEqual(cal.load_suggested(), {"stepper_y": [82.0]})
-        self.assertIn("has all 31 speeds a table holds", cal.lines[0])
-
-    def test_stored_suggestions_are_used(self):
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {
-                "stepper_x": {"intervals": [iv(75, 90, 0.5)], "dips": [],
-                              "suggested": [83.0]},
-                "stepper_y": []})
-            self.assertEqual(cal.load_suggested(), {"stepper_x": [83.0]})
-
-    def test_never_replaces_a_calibrated_speed(self):
-        # a rejected planned speed inside the interval: no suggestion next
-        # to it (MERGE=1 would replace it), the dense one: none at all
-        with tempfile.TemporaryDirectory() as d:
-            cal = suggesting(d, {
-                "stepper_x": [iv(20, 30, 1.0), iv(198, 202, 3.0)],
-                "stepper_y": [iv(20, 30, 1.0)]})
-            got = cal.load_suggested()
-        self.assertEqual(got, {"stepper_x": [25.0], "stepper_y": [25.0]})
-        p = merge.plan([20.0, 30.0, 200.0], got["stepper_x"])
-        self.assertEqual(p["replaced"], [])
 
 
 if __name__ == "__main__":

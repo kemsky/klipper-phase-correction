@@ -16,7 +16,7 @@ MONOTONIC_LIMIT = 0.9   # sum h*mag < 1 keeps the shifted angle monotonic
 # rad per mm/s: how fast the correction may change with speed (summed over
 # the harmonics).  While the toolhead accelerates, a steep table moves the
 # shift in time; far above any calibration (the steepest seen: 0.02, a
-# joint IDEX calibration), it keeps a hand-made or broken table from
+# profile that could not be loaded), it keeps a hand-made or broken table from
 # shifting faster than the motor moves.
 MAX_SPEED_SLOPE = 0.1
 # 32 since 9. 12. 2026 (16 before; a profile with up to 16 points loads as
@@ -95,28 +95,6 @@ def continuous(pts):
 LOW_HOLD = (1, 2)       # = models.LOW_HOLD_HARMONICS
 
 
-def zero_low_end(tables, harmonics):
-    """[(h, speed)]: H1/H2 tables that ramp in from zero below their
-    first non-zero point (speed), as tables were built before 0.12.  H1/H2
-    hold their lowest value now (models.LOW_HOLD_HARMONICS): the old ramp
-    leaves the motor's largest error at low speed uncorrected."""
-    out = {}
-    for d in (0, 1):
-        for h in harmonics:
-            if h not in LOW_HOLD:
-                continue
-            pts = tables[d].get(h) or []
-            if len(pts) > 1 and pts[0][1] == 0.0:
-                nz = [p[0] for p in pts if p[1] > 0.0]
-                if nz:
-                    out[h] = max(out.get(h, 0.0), nz[0])
-    return sorted(out.items())
-
-
-# PHASE_CORRECTION_TRIM gain limits (the motor's error at another
-# temperature: about -0.13 %/C, from a heated-chamber series)
-TRIM_MIN, TRIM_MAX = 0.7, 1.3
-
 
 def check_limits(tables, harmonics, where=""):
     """Aggregate bounds of one stepper's tables {d: {h: [...]}}."""
@@ -154,12 +132,9 @@ def has_tables(tables):
     return any(t for d in tables.values() for t in d.values())
 
 
-def parse(data, names, harmonics, sets=None):
+def parse(data, names, harmonics):
     """Validate a decoded profile.  Returns (steppers, warnings) where
-    steppers = {name: {"tables", "fingerprint", "calibrated"}}.  sets:
-    {name: the harmonics of that stepper} (harmonics_<stepper>; default
-    all of 'harmonics') - a table outside them is validated and left out,
-    like one of a harmonic that is not configured at all."""
+    steppers = {name: {"tables", "fingerprint", "calibrated", "present"}}."""
     if not isinstance(data, dict):
         raise ProfileError("profile is not a JSON object")
     if data.get("type") is not None:
@@ -200,7 +175,6 @@ def parse(data, names, harmonics, sets=None):
             raise ProfileError("%s: unknown table keys %s (expected pos, neg)"
                                % (n, ", ".join(sorted(map(str, unknown)))))
         tables = empty_tables(harmonics)
-        own = (sets or {}).get(n)
         for d, dn in DIRS:
             # a direction that is there is an object ("neg": null is
             # damage: everything that copies an entry reads it as one)
@@ -220,12 +194,6 @@ def parse(data, names, harmonics, sets=None):
                         warnings.append("%s ignored (harmonic not "
                                         "configured)" % where)
                     continue
-                if own is not None and h not in own:
-                    if pts:
-                        warnings.append(
-                            "%s ignored (not in this motor's harmonics: "
-                            "%s)" % (where, ", ".join("%d" % x for x in own)))
-                    continue
                 tables[d][h] = pts
         check_limits(tables, harmonics, n)
         fp = entry.get("fingerprint")
@@ -234,56 +202,19 @@ def parse(data, names, harmonics, sets=None):
                 for v in fp.values())):
             raise ProfileError("%s: fingerprint is not an object of values"
                                % n)
-        group = entry.get("group")
-        if group is not None and not _valid_group(group):
-            raise ProfileError("%s: 'group' is not a valid motor group "
-                               "entry" % n)
         out[n] = {"tables": tables,
-                  "group": group,
                   "fingerprint": fp or None,   # {} counts as missing
                   "calibrated": entry.get("calibrated")
                   or data.get("saved"),
                   "adopted": entry.get("adopted"),
                   "model": entry.get("model"),
                   "source": entry.get("source"),
-                  "joint": bool(entry.get("joint")),
                   "present": n in src}
     for n in src:
         if n not in names:
             warnings.append("%s in profile but not in [phase_correction] "
                             "steppers - ignored" % n)
     return out, warnings
-
-
-def is_joint(entry):
-    """A profile entry / provenance of a JOINT=1 calibration -> its
-    session (True when not recorded), else None."""
-    if not isinstance(entry, dict):
-        return None
-    group = entry.get("group")
-    if entry.get("joint") or (isinstance(group, dict)
-                              and group.get("frame") == "joint"):
-        return entry.get("source") or True
-    return None
-
-
-def _valid_group(g):
-    """{"members": [names], "leader": name, "frame": "own" | "leader" |
-    "joint" (own tables from a joint calibration) | "split" (own tables
-    from a SPLIT=1 calibration, independent of the angle offset),
-    "rel": 1 | -1, "offset": rad or null} (groups.py)."""
-    if not isinstance(g, dict):
-        return False
-    members = g.get("members")
-    if not isinstance(members, list) or len(members) < 2 or not all(
-            isinstance(m, str) for m in members):
-        return False
-    off = g.get("offset")
-    return (g.get("leader") in members
-            and g.get("frame") in ("own", "leader", "joint", "split")
-            and g.get("rel") in (1, -1)
-            and (off is None or (isinstance(off, (int, float))
-                                 and _finite(off))))
 
 
 MAX_READ = 64 << 20     # a report with every stroke is a few MB
@@ -300,12 +231,9 @@ def read(path):
         raise ProfileError("cannot read %s: %s" % (path, e))
 
 
-def build(names, harmonics, tables, provenance, extra=None, sets=None):
-    """sets: {name: the harmonics of a stepper with a list of its own
-    (harmonics_<stepper>)} - written as that entry's "harmonics"
-    (information, a load goes by the config).  A stepper without one
-    gets no such field: a profile without lists per motor is written as
-    it always was."""
+def build(names, harmonics, tables, provenance, extra=None):
+    """The profile as a dict: the tables, and per stepper how they were
+    derived."""
     steppers = {}
     for n in names:
         prov = provenance.get(n) or {}
@@ -315,12 +243,7 @@ def build(names, harmonics, tables, provenance, extra=None, sets=None):
             "adopted": prov.get("adopted"),
             "tables": {dn: {str(h): [list(p) for p in tables[n][d][h]]
                             for h in harmonics} for d, dn in DIRS}}
-        if sets is not None and sets.get(n) is not None:
-            steppers[n]["harmonics"] = [h for h in harmonics
-                                        if h in sets[n]]
-        # how they were derived ("joint": no calibration report of its
-        # own kind to refit / merge into; kept across a restart)
-        for k in ("model", "source", "group", "joint"):
+        for k in ("model", "source"):
             if prov.get(k):
                 steppers[n][k] = prov[k]
     data = {"version": PROFILE_VERSION, "plugin": "phase_correction",
@@ -329,35 +252,6 @@ def build(names, harmonics, tables, provenance, extra=None, sets=None):
     if extra:
         data.update(extra)
     return data
-
-
-REPORT_PREFIXES = ("calibration", "verify", "live", "lut", "joint", "direct",
-                   "shaketune", "wobblescope")
-PANEL_FILES = ("labels.json", "meta.json")
-
-
-def output_path(results_dir, name, protected=()):
-    """The path a G-code parameter (REFIT OUT=) may write: a plain *.json
-    file name in results_dir that is not one of the protected files (the
-    profile, its backup, settings.json), a panel file or a report.  Any
-    other path - a directory, ~, .., a link to the profile - is refused,
-    so a command cannot overwrite an unrelated file.  ValueError."""
-    name = (name or "").strip()
-    base = os.path.basename(name)
-    if not base or base != name or base.startswith(".") \
-            or not base.lower().endswith(".json") or len(base) > 128:
-        raise ValueError("OUT= must be a file name like refit-x.json "
-                         "(written to %s)" % results_dir)
-    if base in PANEL_FILES or base.split("-", 1)[0] in REPORT_PREFIXES \
-            or base in {os.path.basename(p) for p in protected}:
-        raise ValueError("OUT=%s would overwrite the profile, the settings "
-                         "or a report" % base)
-    path = os.path.join(results_dir, base)
-    real = os.path.realpath(path)
-    if any(real == os.path.realpath(p) for p in protected):
-        raise ValueError("OUT= must not be the active profile (omit OUT= "
-                         "to apply, then SAVE)")
-    return path
 
 
 def write_atomic(path, data):
@@ -395,125 +289,6 @@ def tables_id(tables, harmonics):
                         .encode("ascii")).hexdigest()[:10]
 
 
-def unused_tables(data, names, harmonics, sets):
-    """{stepper: [h]}: the configured harmonics a profile has a table
-    for that the stepper's own list (sets) leaves out.  They are not
-    loaded; the plugin says so in a note."""
-    src = data.get("steppers") if isinstance(data, dict) else None
-    out = {}
-    for n in names:
-        own = (sets or {}).get(n)
-        entry = src.get(n) if isinstance(src, dict) else None
-        raw = entry.get("tables") if isinstance(entry, dict) else None
-        if own is None or not isinstance(raw, dict):
-            continue
-        hs = set()
-        for per in raw.values():
-            for key, pts in (per.items() if isinstance(per, dict) else ()):
-                try:
-                    h = int(key)
-                except (TypeError, ValueError):
-                    continue
-                if pts and h in harmonics and h not in own:
-                    hs.add(h)
-        if hs:
-            out[n] = sorted(hs)
-    return out
-
-
-def profile_tables_ids(data, names, harmonics, sets=None):
-    """{stepper: tables_id} of a profile's tables over all the harmonics
-    the profile was made with, for the steppers whose id differs from the
-    one over the harmonics loaded (the configured ones; sets: per stepper,
-    harmonics_<stepper>).  A profile made with H8 and loaded with
-    `harmonics: 1, 2, 4` keeps the identity its reports carry, so they
-    still count as measuring these tables."""
-    ph = data.get("harmonics") if isinstance(data, dict) else None
-    if not isinstance(ph, list) or not all(
-            isinstance(h, int) and 1 <= h <= 16 for h in ph):
-        return {}
-    allh = sorted(set(ph) | set(harmonics))
-    left = {n: [h for h in allh if h not in harmonics
-                or h not in (sets or {}).get(n, harmonics)] for n in names}
-    if not any(left.values()):
-        return {}
-    try:
-        parsed, _ = parse(data, names, allh)
-    except ProfileError:
-        return {}
-    out = {}
-    for n in names:
-        t = parsed[n]["tables"]
-        if not any(t[d].get(h) for d in t for h in left[n]):
-            continue
-        full = tables_id(t, allh)
-        if full is not None:
-            out[n] = full
-    return out
-
-
-KEPT_PROVENANCE = ("fingerprint", "calibrated", "adopted", "model", "source",
-                   "group", "joint")
-
-
-def keep_left_out(data, loaded, unchanged, with_calibration=False):
-    """A profile about to be written (data) gets back the tables of the
-    harmonics the config leaves out (e.g. H8 under `harmonics: 1, 2, 4`,
-    or H4 of a motor with `harmonics_stepper_y: 1, 2`: its entry's
-    "harmonics") from the loaded profile, for the motors whose tables did
-    not change since it was loaded ('unchanged': tables_id_profile).
-    Without this the first save after leaving a harmonic out would drop it
-    for every motor, and setting it back in the config would need a new
-    calibration.  A motor that was calibrated since is not 'unchanged':
-    its left-out tables are gone with the save.  with_calibration (lists
-    per motor configured): a motor with no table in use gets the loaded
-    entry's calibration with its kept tables."""
-    if not unchanged or not isinstance(loaded, dict):
-        return data
-    ph = loaded.get("harmonics")
-    if not isinstance(ph, list):
-        return data
-    ph = [h for h in ph if isinstance(h, int) and not isinstance(h, bool)]
-    base = list(data["harmonics"])
-    src = loaded.get("steppers") or {}
-    kept = set()
-    for n in unchanged:
-        t = ((src.get(n) or {}).get("tables") or {})
-        dst = data["steppers"].get(n)
-        if dst is None or not isinstance(t, dict):
-            continue
-        own = dst.get("harmonics")
-        per_motor = isinstance(own, list)
-        if not per_motor:
-            own = base
-        mine = set()
-        # no table of its own in use (all of them left out): the entry
-        # has no calibration to name, the kept tables bring theirs
-        bare = not any(pts for per in dst["tables"].values()
-                       for pts in per.values())
-        for dn in ("pos", "neg"):
-            per = t.get(dn) or {}
-            for h in ph:
-                pts = per.get(str(h))
-                if pts and h not in own:
-                    dst["tables"][dn][str(h)] = pts
-                    mine.add(h)
-        if mine and per_motor:
-            # what the entry holds tables for
-            dst["harmonics"] = sorted(set(own) | mine)
-        if mine and bare and with_calibration:
-            # 'unchanged' also means: still the loaded calibration (the
-            # caller compares source and time, not only the points), so
-            # a kept table never gets another calibration's name.  Here
-            # the motor has none in use: the loaded entry's stays
-            for k in KEPT_PROVENANCE:
-                v = (src.get(n) or {}).get(k)
-                if v is not None:
-                    dst[k] = v
-        kept |= mine
-    if kept:
-        data["harmonics"] = sorted(set(base) | kept)
-    return data
 
 
 def previous_path(path):

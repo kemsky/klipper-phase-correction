@@ -1,13 +1,18 @@
 # Phase correction: per-stepper state, electrical angle reference and the
 # native wrapper lifecycle (attach / detach / table push)
 #
+# In the K1 series Klipper the wrapper is the stepper's own kinematics
+# object (MCU_stepper.set_stepper_kinematics) and forwards to the inner one
+# (kinematics or input shaper).  Before every step generation it is brought
+# in line with the wanted state (reconcile, a step generator that runs
+# first).
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 import math
 
-from . import core, mslut
-from .actuators import has_field
-from .links import trouble
+from . import core
+from .driver import has_field
 
 MAXH = 8                 # harmonic slots (C side: PS_MAXH)
 STOCK_MAX_ERROR = 0.000025
@@ -15,43 +20,47 @@ FP_FIELDS = ("mres", "intpol", "toff", "hstrt", "hend", "tbl", "tpfd", "chm",
              "vhighchm", "vhighfs", "en_pwm_mode", "en_spreadcycle",
              "tpwmthrs", "shaft", "semin",
              # the current scaling behind run_current: the same amps can
-             # come from another IRUN / GLOBALSCALER / range (Kalico's
-             # driver_CS, the TMC2240 / 5262 current_range)
+             # come from another IRUN / GLOBALSCALER / range
              "irun", "globalscaler", "current_range",
              # TMC5262 current / angle regulator
              "cur_p", "cur_i", "angle_p", "angle_i",
              # step filter (TMC22xx), TMC2130 / 2660 chopper details;
              # not dedge: Klipper sets it from the MCU build's step-on-both-
-             # edges support, a reflash may flip it (driver_notes reads it)
+             # edges support, a reflash may flip it (driver_infos reads it)
              "multistep_filt", "rndtf", "hdec", "sync", "vsense")
-# only recorded while stealthChop can run (en_pwm_mode): the TMC2240's
-# phase carry-over into spreadCycle and the TMC5262's regulator (Klipper
-# PR #7408 would set them also for spreadCycle, where they do nothing)
+# only recorded while stealthChop can run (en_pwm_mode)
 FP_STEALTH_FIELDS = ("sg4_angle_offset", "cur_p", "cur_i", "angle_p",
                      "angle_i")
 # changed by the driver's idle current on the TMC2660, not a setup change
 FP_SKIP = {"tmc2660": ("vsense",)}
 # vhighfs/vhighchm switch to full steps / constant off time above THIGH;
 # THIGH itself only counts when one of them is on (otherwise it just ends
-# the CoolStep window, and autotune recomputes it)
-# semin > 0 = CoolStep on (klipper_tmc_autotune enables it on X/Y above
-# ~0.75 rotation distance per second): the driver may lower the coil
-# current with the load, and the motor error depends on the current
-# Microstep wave table (MSLUT) fields: a custom table changes the current
-# vector on every MSCNT, so all tables calibrated on another wave are void.
+# the CoolStep window)
+# semin > 0 = CoolStep on: the driver may lower the coil current with the
+# load, and the motor error depends on the current
+# Microstep wave table (MSLUT) fields of the drivers that have one (the
+# TMC2226 of the K1 has none): a custom table changes the current vector on
+# every MSCNT, so all tables calibrated on another wave are void.
 # TMC2240 offset_sin90 trims coil quadrature the same way.
-WAVE_FIELDS = mslut.LUT_FIELDS + ("offset_sin90",)
-# Klipper/Kalico defaults (klippy/extras/tmc.py TMCWaveTableHelper)
-WAVE_DEFAULT = dict(mslut.DEFAULT, offset_sin90=0)
-# Drivers with MSCNT/MSTEP readback (Kalico/Klipper TMC phase tracking)
-TMC_DRIVERS = ("tmc5160", "tmc5262", "tmc2240", "tmc2130", "tmc2209",
-               "tmc2208", "tmc2660")
+WAVE_FIELDS = tuple("mslut%d" % i for i in range(8)) + (
+    "w0", "w1", "w2", "w3", "x1", "x2", "x3", "start_sin", "start_sin90",
+    "offset_sin90")
+# Klipper's defaults (klippy/extras/tmc.py)
+WAVE_DEFAULT = {
+    "mslut0": 0xAAAAB554, "mslut1": 0x4A9554AA, "mslut2": 0x24492929,
+    "mslut3": 0x10104222, "mslut4": 0xFBFFFFFF, "mslut5": 0xB5BB777D,
+    "mslut6": 0x49295556, "mslut7": 0x00404222, "w0": 2, "w1": 1, "w2": 1,
+    "w3": 1, "x1": 128, "x2": 255, "x3": 255, "start_sin": 0,
+    "start_sin90": 247, "offset_sin90": 0}
+# Drivers with MSCNT/MSTEP readback (Klipper's TMC phase tracking)
+TMC_DRIVERS = ("tmc5160", "tmc2240", "tmc2130", "tmc2209", "tmc2208",
+               "tmc2660")
 # Speed-dependent defaults expressed as electrical frequency (Hz), converted
 # with the motor's electrical period (4 full steps of travel). Full
-# correction from 3 Hz (2.4 mm/s at 0.8 mm): on black2 (0.13.1, two
-# accelerometers) it removed 60-80 % of H2/H8 at 5-6 mm/s where the old
-# 2.5-12.5 Hz ramp removed 20-40 %, and changed nothing from 10 mm/s up;
-# the simulation showed no step timing problems at reversals.
+# correction from 3 Hz (2.4 mm/s at 0.8 mm, 4.3 mm/s at the K1's 1.44 mm):
+# below 3 Hz the ramp removed much less of H2/H8 at 5-6 mm/s, and changed
+# nothing from 10 mm/s up; the simulation showed no step timing problems at
+# reversals.
 F_MIN, F_FULL, F_BAND = 0.625, 3.0, 3.0
 # standstill MSCNT reads that count against the steps before a driver is
 # reported as counting the other way (one could be a lost-step accident)
@@ -61,18 +70,19 @@ OPPOSITE_CONFIRM = 2
 STUCK_CONFIRM = 2
 # drivers whose IOIN register carries the chip version in bits 31..24
 # (the tmc2208 module also drives the 2225, tmc2209 the 2226; the 2660 has
-# no IOIN, the 5262 no version field)
+# no IOIN)
 IOIN_VERSION_DRIVERS = ("tmc2130", "tmc2208", "tmc2209", "tmc2240",
                         "tmc5160")
-
-
-# a shift that changes while the motor moves (a TRIM gain while printing, a
-# correction that ends or starts mid-move): largest change per step
-# generation, in microsteps
+# a shift that changes while the motor moves (a correction that ends or
+# starts mid-move): largest change per step generation, in microsteps
 RAMP_STEPS = 0.25
 # an angle reference this close to the one in use is the same (MSCNT counts of
 # 1024 per electrical period): no shift moves by RAMP_STEPS for it
 REF_SAME = 2.0
+# the step command of the stepper's step queue (the compression tolerance
+# is set per queue, with the command tags it sends)
+STEP_CMD = "queue_step oid=%c interval=%u count=%hu add=%hi"
+DIR_CMD = "set_next_step_dir oid=%c dir=%c"
 
 
 def _wrap(c):
@@ -85,15 +95,14 @@ def counting_verdict(prev, cur, sign, phases):
 
     "same": MSCNT moved with the steps (the normal case); "opposite": it
     moved the same amount the other way - the [tmc] section reads a driver
-    that counts against this stepper (cs_pin / uart_pin of another driver,
-    e.g. swapped within an AWD pair, or an inverted driver direction);
-    "stuck": the motor moved but the counter read the same value (the
-    section reads a driver that gets no step pulses, or reads that do not
-    come back from the driver: issue Discord 10. 12. 2026, MSCNT 0 at every
-    homing); "mismatch": neither (lost steps, a driver reset); None: the two
-    positions cannot tell (less than two microsteps away from a multiple of
-    half the electrical period, where both directions land on the same
-    count; a stuck counter shows also at half a period)."""
+    that counts against this stepper (pins of another driver, or an
+    inverted driver direction); "stuck": the motor moved but the counter
+    read the same value (the section reads a driver that gets no step
+    pulses, or reads that do not come back from the driver); "mismatch":
+    neither (lost steps, a driver reset); None: the two positions cannot
+    tell (less than two microsteps away from a multiple of half the
+    electrical period, where both directions land on the same count; a
+    stuck counter shows also at half a period)."""
     q = 1024.0 / phases
     tol = q / 2.0 + 0.5
     exp = sign * q * (cur[0] - prev[0])
@@ -113,13 +122,12 @@ def counting_verdict(prev, cur, sign, phases):
 
 LAYOUT_MISMATCH = (
     "stepper_kinematics layout mismatch - the plugin does not match this "
-    "firmware. Update the plugin and Klipper. %s"
-    % trouble("correction-disabled-firmware-mismatch"))
+    "firmware. Update the plugin and Klipper")
 
 
 def merge_motor_notes(per_motor):
     """[(motor, text)] -> ["motor, motor: text"], one line per text in the
-    order first seen (four AWD motors with the same note: one line)."""
+    order first seen."""
     order, who = [], {}
     for n, t in per_motor:
         if t not in who:
@@ -158,8 +166,10 @@ class CorrectedStepper:
         if raw == ffi.NULL:
             raise pc.printer.config_error("phase_correction: out of memory")
         self.wrapper = ffi.gc(raw, plib.phase_sk_free)
-        self.se = stepper._syncemitter
-        self.inner_ref = None
+        self.queue = stepper._stepqueue      # the stepper's step queue
+        self.lookback = plib.phase_sk_lookback()   # C: PS_VELOCITY_DT
+        self.inner_ref = None       # the kinematics wrapped (kept alive)
+        self.inner_last = None      # ... before the last detach
         self.attached = False
         self.debug_ref = None   # (mcu_pos, mscnt) for batch tests
         self.fine = 0.0         # MSCNT counts the driver sits off-grid
@@ -171,8 +181,8 @@ class CorrectedStepper:
         self.stuck = None       # why the counter is stuck (text): no reference
         self.pushed = None
         self.pushed_k = None
-        self.tables_dirty = False   # set_trim(defer=True): push at reconcile
-        self.pushed_gain = None     # TRIM gain of the tables in C
+        self.tables_dirty = False
+        self.pushed_gain = None     # gain of the tables in C (fades)
         self.pushed_mute = None
         self.pushed_ref = None  # (ref_mcu, angle0) the C side works with
         self.fading = False     # no longer wanted, but still moving
@@ -253,13 +263,13 @@ class CorrectedStepper:
 
     REVERSED_TEXT = (
         "the driver's microstep counter (MSCNT) runs against the steps: the "
-        "[tmc] section reads another driver (cs_pin / uart_pin swapped, e.g. "
-        "within an AWD pair) or the driver direction is inverted (shaft)")
+        "[tmc] section reads another driver (uart_pin / cs_pin of another "
+        "slot) or the driver direction is inverted (shaft)")
 
     STUCK_TEXT = (
         "the driver's microstep counter (MSCNT) does not move with the steps: "
         "the [tmc] section reads a driver that gets no step pulses from this "
-        "motor (cs_pin / uart_pin of another slot), or reads do not come "
+        "motor (uart_pin / cs_pin of another slot), or reads do not come "
         "back from the driver")
 
     def ioin_version(self):
@@ -288,15 +298,15 @@ class CorrectedStepper:
             return ("the driver's microstep counter (MSCNT) does not move "
                     "with the steps, and its IOIN register reads 0x%08x "
                     "(version 0x%02x): reads do not come back from the "
-                    "driver (check the SPI / UART wiring and pins and the "
+                    "driver (check the UART wiring and pins and the "
                     "module's logic power), so "
                     "Klipper cannot see its faults (overtemperature, short) "
                     "either" % (raw, ver))
         return ("the driver's microstep counter (MSCNT) does not move with "
                 "the steps although the driver answers (IOIN version "
                 "0x%02x): the [tmc] section most likely talks to a driver "
-                "that gets no step pulses from this motor (check cs_pin / "
-                "uart_pin against the slot the motor is wired to)" % ver)
+                "that gets no step pulses from this motor (check uart_pin "
+                "against the slot the motor is wired to)" % ver)
 
     def _say(self, msg):
         logging.warning(msg)
@@ -309,7 +319,7 @@ class CorrectedStepper:
         """Compare this standstill read with the previous one: a driver
         whose counter runs the other way, or does not move at all, gets no
         angle reference.  The firmware's own phase tracking cannot catch
-        it: Kalico re-reads MSCNT at every homing and only logs "phase
+        it: it re-reads MSCNT at every homing and only logs "phase
         change"."""
         prev, self.last_read = self.last_read, (pos, mscnt)
         if prev is None or self.debug_ref is not None:
@@ -326,8 +336,8 @@ class CorrectedStepper:
                 self.stuck = self.STUCK_TEXT
                 self.stuck = self.stuck_text()
                 self._say("phase_correction: %s: %s. Correction off for this "
-                          "motor (docs/troubleshooting.md)" % (self.name,
-                                                               self.stuck))
+                          "motor (README, Chopper mode)" % (self.name,
+                                                                self.stuck))
             return
         self.stuck_n = 0
         if v == "same" and self.stuck:
@@ -345,7 +355,7 @@ class CorrectedStepper:
         if self.opposite >= OPPOSITE_CONFIRM and not self.reversed:
             self.reversed = True
             self._say("phase_correction: %s: %s. Correction off for this "
-                      "motor (docs/troubleshooting.md)" % (
+                      "motor (README, Chopper mode)" % (
                           self.name, self.REVERSED_TEXT))
 
     # Runs from the stepper:sync_mcu_position event (after homing / set
@@ -399,28 +409,13 @@ class CorrectedStepper:
                          * (mcu_pos - ref[0]) / self.phases())
 
     # compression tolerance -------------------------------------------------
-    # the step command the firmware set up for this stepper: Kalico
-    # bleeding-edge's high_precision_step_compress uses queue_step_hp, and
-    # the step queue then encodes that format - another tag here makes the
-    # MCU shut down with "Invalid command"
-    STEP_CMD = "queue_step oid=%c interval=%u count=%hu add=%hi"
-    STEP_CMD_HP = ("queue_step_hp oid=%c interval=%u count=%hu "
-                   "add=%hi add2=%hi shift=%hi")
-
-    def step_command(self):
-        if getattr(self.stepper, "_high_precision_stepcompr", False):
-            return self.STEP_CMD_HP
-        return self.STEP_CMD
-
     def set_max_error(self, seconds):
+        """The compression tolerance of this stepper's step queue (the
+        correction survives only a fine one)."""
         mcu = self.stepper.get_mcu()
-        step_tag = mcu.lookup_command(self.step_command()).get_command_tag()
-        dir_tag = mcu.lookup_command(
-            "set_next_step_dir oid=%c dir=%c").get_command_tag()
-        sc = self.flib.syncemitter_get_stepcompress(self.se)
-        self.flib.stepcompress_fill(sc, self.stepper.get_oid(),
-                               mcu.seconds_to_clock(seconds), step_tag,
-                               dir_tag)
+        self.flib.stepcompress_fill(
+            self.queue, mcu.seconds_to_clock(seconds),
+            mcu.lookup_command_tag(STEP_CMD), mcu.lookup_command_tag(DIR_CMD))
 
     # tables ----------------------------------------------------------------
     def ramp_gain(self, tables, gain, k):
@@ -437,17 +432,15 @@ class CorrectedStepper:
 
     def push_tables(self, ramp=False):
         """Copy the tables to the helper (magnitudes rad -> mm).  ramp:
-        the motor may be moving - a changed TRIM gain in small steps, one
-        per call; tables_dirty stays set until it is reached."""
+        the motor may be moving - the gain changes in small steps, one per
+        call; tables_dirty stays set until it is reached."""
         ffi, plib = self.ffi, self.plib
         k = self.k_abs()
         hs = self.pc.harmonics
         ok = plib.phase_sk_set_harmonics(self.wrapper, len(hs),
                                          ffi.new("int[]", hs)) == 0
         tables = self.pc.store.tables[self.name]
-        # PHASE_CORRECTION_TRIM: the whole correction scaled
-        want = 0.0 if self.fading else \
-            getattr(self.pc, "trim_gain", lambda n: 1.0)(self.name)
+        want = 0.0 if self.fading else 1.0
         g = self.ramp_gain(tables, want, k) if ramp else want
         for d in (0, 1):
             for slot, h in enumerate(hs):
@@ -465,19 +458,26 @@ class CorrectedStepper:
         self.tables_dirty = g != want
 
     # reconcile (runs before every step generation, must not pause) ---------
+    def peek(self, sk):
+        """(trap queue, step queue, step distance, commanded position, pre,
+        post) of a kinematics, read through this build's struct layout."""
+        ffi, plib = self.ffi, self.plib
+        tq, sc = ffi.new("struct trapq **"), ffi.new("struct stepcompress **")
+        dist, pos, pre, post = (ffi.new("double *") for _ in range(4))
+        plib.phase_sk_peek(sk, tq, sc, dist, pos, pre, post)
+        return tq[0], sc[0], dist[0], pos[0], pre[0], post[0]
+
     def wanted(self, cur):
+        """The correction should be on for this stepper now: enabled (or
+        under calibration), its electrical angle known, and its
+        kinematics on the toolhead's motion queue (not FORCE_MOVE's)."""
         if not self.pc.is_active(self.name):
             return False
-        # a motor group as a whole: a member without its angle (driver
-        # reset, reversed) takes the others off too, a lone share of a
-        # joint split can add error
-        # ... and the motors of one JOINT=1 calibration (unit_of)
-        for m in getattr(self.pc, "unit_of", self.pc.group_of)(self.name):
-            st = self.pc.steppers.get(m)
-            if st is None or st.reference() is None:
-                return False
-        tq = self.flib.itersolve_get_trapq(cur)
-        return tq == self.pc.toolhead.get_trapq()
+        # without an angle reference there is nothing to correct with: off
+        # (the driver was reset, counts the other way or does not move)
+        if self.reference() is None:
+            return False
+        return self.peek(cur)[0] == self.pc.toolhead.get_trapq()
 
     def jump(self):
         """Would taking the correction off (or putting it on) here move the
@@ -502,8 +502,7 @@ class CorrectedStepper:
         """No longer wanted.  True: the motor is moving with a shift, which
         goes down a little with every step generation (same angle reference
         as before); False: detach now."""
-        if self.flib.itersolve_get_trapq(self.inner_ref) \
-                != self.pc.toolhead.get_trapq() \
+        if self.peek(self.inner_ref)[0] != self.pc.toolhead.get_trapq() \
                 or (self.fading and not self.pushed_gain) or not self.jump():
             return False
         if not self.fading:
@@ -514,19 +513,44 @@ class CorrectedStepper:
         self.push_tables(ramp=True)
         return True
 
+    def _unstack(self, cur):
+        """-> the kinematics to wrap.  An input shaper update installs a
+        second shaper over each stepper; found our wrapper installed, it
+        keeps that as the shaper's own inner one.  The shaper is wrapped
+        instead and gets our former inner (else the two would call each
+        other)."""
+        iser = self.pc.printer.lookup_object("input_shaper", None)
+        shapers = list(getattr(iser, "stepper_kinematics", None) or ())
+        origs = list(getattr(iser, "orig_stepper_kinematics", None) or ())
+        if self.inner_last is not None and len(shapers) == len(origs):
+            for i, sk in enumerate(shapers):
+                if sk == cur and origs[i] == self.wrapper:
+                    if self.flib.input_shaper_set_sk(cur, self.inner_last) == 0:
+                        origs[i] = self.inner_last
+                        iser.orig_stepper_kinematics = origs
+                    break
+        return cur
+
+    def _adopt(self, inner):
+        """Wrap 'inner' with the wrapper's own generation state (see
+        phase_sk_adopt); klippy then knows the wrapper as the stepper's
+        kinematics again."""
+        self.plib.phase_sk_adopt(self.wrapper, inner)
+        self.stepper.set_stepper_kinematics(self.wrapper)
+
     def reconcile(self):
-        """Bring the syncemitter in line with the wanted state, before every
-        step generation (flush callback):
-          attached, but evicted by klippy (set_stepper_kinematics)  -> drop
+        """Bring the stepper's kinematics in line with the wanted state,
+        before every step generation:
+          attached, but klippy put another kinematics on the stepper
+                                                    -> take the new one
+                                                       in (input shaper update)
           attached, but no longer wanted                -> hand back, detach
           (in the middle of a move: first fade the shift out, fade_out())
           detached and wanted (enabled, reference known, on the toolhead's
-          trapq)                                         -> attach
-        then mirror the inner kinematics' fields and push changed tables /
-        parameters.  Returns True if the step generation scan windows
-        changed (the caller rescans them)."""
+          trap queue)                                 -> attach
+        then mirror what changed and push changed tables / parameters."""
         rescan = False
-        cur = self.flib.syncemitter_get_stepper_kinematics(self.se)
+        cur = self.stepper._stepper_kinematics
         if self.attached:
             if cur != self.wrapper:
                 # evicted by stepper.set_stepper_kinematics()
@@ -534,17 +558,12 @@ class CorrectedStepper:
                 self.plib.phase_sk_detach(self.wrapper)
                 self._detached()
                 rescan = True
-            elif not self.wanted(self.inner_ref):
-                # presync first: a set_position() since the last flush is
-                # only in the inner kinematics, and detach copies the
-                # wrapper's position back (a stale one makes the solver
-                # emit the whole difference at once: "Invalid sequence")
+            elif not self.wanted(cur):
                 changed = self.plib.phase_sk_presync(self.wrapper)
                 if self.fade_out():
                     return bool(changed)
                 self.plib.phase_sk_detach(self.wrapper)
-                self.flib.syncemitter_set_stepper_kinematics(self.se,
-                                                        self.inner_ref)
+                self.stepper.set_stepper_kinematics(self.inner_ref)
                 self._detached()
                 return True
             elif self.ref_changed() or self.fading:
@@ -560,24 +579,48 @@ class CorrectedStepper:
                 if self.fading:
                     self.fading, self.tables_dirty = False, True
         if not self.attached:
-            if cur == self.ffi.NULL or not self.wanted(cur):
+            if cur == self.ffi.NULL:
                 return rescan
-            inner = self.stepper.get_stepper_kinematics()
-            if inner != cur:
-                return rescan
-            # before attach: presync reads and writes the firmware's struct
-            # through this build's layout
-            if not self.peek_ok(cur):
-                self.pc.fatal(LAYOUT_MISMATCH)
-                return rescan
-            self.inner_ref = inner          # keeps the inner sk alive
-            self.plib.phase_sk_attach(self.wrapper, cur)
-            if not self.layout_ok(cur):
+            if cur == self.wrapper:
+                # put back as this stepper's kinematics while we were not
+                # attached (FORCE_MOVE installs the object it evicted):
+                # wrap the kinematics we had before, again
+                inner = self.inner_last
+                if inner is None or not self.wanted(cur):
+                    if inner is not None:
+                        self.plib.phase_sk_attach(self.wrapper, inner)
+                        self.plib.phase_sk_detach(self.wrapper)
+                        self.stepper.set_stepper_kinematics(inner)
+                    return rescan
+                if not self.peek_ok(inner):
+                    self.pc.fatal(LAYOUT_MISMATCH)
+                    return rescan
+                self.inner_ref = inner          # keeps the inner sk alive
+                self.plib.phase_sk_attach(self.wrapper, inner)
+            else:
+                if not self.wanted(cur):
+                    return rescan
+                inner = self._unstack(cur)
+                # before attach: peek reads the firmware's struct through
+                # this build's layout
+                if not self.peek_ok(inner):
+                    self.pc.fatal(LAYOUT_MISMATCH)
+                    return rescan
+                self.inner_ref = inner          # keeps the inner sk alive
+                if rescan and self.inner_last is not None \
+                        and self.inner_last != inner:
+                    # klippy put a new kinematics on the stepper since our
+                    # last step generation: ours is the current state
+                    self._adopt(inner)
+                else:
+                    self.plib.phase_sk_attach(self.wrapper, inner)
+                    self.stepper.set_stepper_kinematics(self.wrapper)
+            if not self.layout_ok(self.inner_ref):
                 self.plib.phase_sk_detach(self.wrapper)
+                self.stepper.set_stepper_kinematics(self.inner_ref)
                 self.inner_ref = None
                 self.pc.fatal(LAYOUT_MISMATCH)
                 return rescan
-            self.flib.syncemitter_set_stepper_kinematics(self.se, self.wrapper)
             self.attached = True
             self.settling = True        # no shift before: nothing to ramp
             self.pushed = None
@@ -625,28 +668,32 @@ class CorrectedStepper:
 
     def peek_ok(self, inner):
         """This build's view of the firmware's struct stepper_kinematics
-        (read only) against the firmware's own accessors."""
-        ffi, flib = self.ffi, self.flib
-        tq = ffi.new("struct trapq **")
-        pos, pre, post = (ffi.new("double *") for _ in range(3))
-        self.plib.phase_sk_peek(inner, tq, pos, pre, post)
-        return (tq[0] == flib.itersolve_get_trapq(inner)
-                and pos[0] == flib.itersolve_get_commanded_pos(inner)
-                and pre[0] == flib.itersolve_get_gen_steps_pre_active(inner)
-                and post[0] == flib.itersolve_get_gen_steps_post_active(inner))
+        (read only) against what klippy knows about the stepper: its step
+        queue and trap queue, its step distance, the commanded position
+        (the firmware's own accessor), and generation windows inside the
+        time the toolhead keeps moves for."""
+        tq, sc, dist, pos, pre, post = self.peek(inner)
+        return (tq == self.stepper.get_trapq() and sc == self.queue
+                and dist == self.stepper.get_step_dist()
+                and pos == self.flib.itersolve_get_commanded_pos(inner)
+                and pre >= 0.0 and post >= 0.0
+                and max(pre, post) <= self.pc.toolhead.kin_flush_delay + 1e-9)
 
     def layout_ok(self, inner):
         """Check the wrapper's view of struct stepper_kinematics against the
-        firmware's own accessors (guards against ABI drift)."""
+        firmware's own accessor (guards against ABI drift)."""
         w, flib = self.wrapper, self.flib
-        return (flib.itersolve_get_trapq(w) == flib.itersolve_get_trapq(inner)
-                and flib.itersolve_get_commanded_pos(w)
+        return (flib.itersolve_get_commanded_pos(w)
                 == flib.itersolve_get_commanded_pos(inner)
-                and flib.itersolve_get_gen_steps_pre_active(w)
-                == flib.itersolve_get_gen_steps_pre_active(inner)
-                and abs(flib.itersolve_get_gen_steps_post_active(w)
-                        - flib.itersolve_get_gen_steps_post_active(inner)
-                        - self.plib.phase_sk_lookback()) < 1e-9)
+                and self.peek(w)[0] == self.peek(inner)[0])
+
+    def scan_need(self):
+        """How long the toolhead has to keep moves for this wrapper (s):
+        the inner kinematics' backward window plus the velocity lookback
+        before it.  0 when not attached (nothing wrapped)."""
+        if not self.attached or self.inner_ref is None:
+            return 0.0
+        return self.peek(self.inner_ref)[4] + self.lookback
 
     def presync_only(self):
         if self.attached:
@@ -654,7 +701,7 @@ class CorrectedStepper:
 
     def _detached(self):
         self.attached = False
-        self.inner_ref = None
+        self.inner_last, self.inner_ref = self.inner_ref, None
         self.pushed = self.pushed_ref = None
         self.settling = False
         if self.fading:
@@ -718,8 +765,8 @@ class CorrectedStepper:
                        "between stealthChop and spreadCycle, and near that "
                        "speed the driver may switch back and forth. "
                        "Recommended: calibrate and print in one mode "
-                       "(spreadCycle: leave stealthchop_threshold unset). %s"
-                       % (thr, trouble("advice-stealthchop-below-a-speed")))
+                       "(spreadCycle: leave stealthchop_threshold unset)."
+                       % thr)
         return out
 
     def _toff_tbl(self):
@@ -749,34 +796,27 @@ class CorrectedStepper:
         if fields is None:
             return []
         out = []
-        # a console warning up to 0.16.0; its effect is not measured
         pair = self._toff_tbl()
         if pair:
             tbl, need = pair
             out.append("chopper off time TOFF=1 with blank time TBL=%d is "
                        "outside the data sheet's range (TOFF=1 needs "
-                       "TBL>=%d); optional: tbl: %d in the motor's "
-                       "[autotune_tmc] section (or driver_TBL: %d without "
-                       "autotune), then recalibrate. %s" % (
-                           tbl, need, need, need, trouble(
-                               "info-chopper-off-time-1-with-a-short-blank-"
-                               "time")))
+                       "TBL>=%d); optional: driver_TBL: %d in the [tmc] "
+                       "section, then recalibrate." % (tbl, need, need))
         if self.driver_name() in ("tmc2208", "tmc2209") and all(
                 has_field(self.tmc, f) and int(fields.get_field(f))
                 for f in ("multistep_filt", "dedge")):
-            # a console warning up to 0.16.0, where it read as a must-fix
             out.append("nothing to do: multistep_filt with dedge (Klipper's "
                        "default) is a data sheet remark with no known effect "
                        "on the correction; the filter acts above ~%.0f "
-                       "mm/s. %s" % (750 * self.period() / 4.0, trouble(
-                           "info-step-filter-with-double-edge-stepping")))
+                       "mm/s." % (750 * self.period() / 4.0))
         return out
 
     def _stealth_threshold(self):
         """Speed (mm/s) below which the driver runs stealthChop, from the
-        cached registers (what is set now, also by klipper_tmc_autotune or
-        SET_TMC_FIELD, not the config), if that switch lies inside the
-        printing speeds; else None."""
+        cached registers (what is set now, also by SET_TMC_FIELD or a
+        macro, not the config), if that switch lies inside the printing
+        speeds; else None."""
         fields = getattr(self.tmc, "fields", None)
         if fields is None or not has_field(self.tmc, "tpwmthrs"):
             return None
@@ -817,6 +857,6 @@ class CorrectedStepper:
         return float(round(v)) if 1.0 <= v < 10000 else None
 
     def driver_name(self):
-        # module name (tmc5160, tmc2209, ...); tmc.name is the stepper name
-        # on mainline Klipper
+        # module name (tmc5160, tmc2209, ...)
         return type(self.tmc).__module__.split(".")[-1]
+

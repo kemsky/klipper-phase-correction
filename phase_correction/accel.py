@@ -4,8 +4,8 @@
 # Order, the first that is set wins:
 #   ACCEL_CHIP_<STEPPER>=  command parameter for this motor
 #   ACCEL_CHIP=            command parameter for all motors
-#   accel_chip_<stepper>:  printer.cfg / web panel setting for this motor
-#   accel_chip:            printer.cfg / web panel setting for all motors
+#   accel_chip_<stepper>:  printer.cfg setting for this motor
+#   accel_chip:            printer.cfg setting for all motors
 #   [resonance_tester]     the chip of the axis the motor moves
 #   the first accelerometer in the config
 #

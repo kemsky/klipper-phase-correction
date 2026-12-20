@@ -1,177 +1,243 @@
 # What a calibration keeps when its end goes wrong: tables outside the limits
-# (one motor only), a failed way back of JOINT=1, and the "little
-# improvement" rule of SPLIT=1 (audit of 11 Dec 2026).
+# (one motor only; audit of 11 Dec 2026).
 #   python3 -m unittest tests/test_refused_tables.py
-import math
+import cmath
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _pc import load  # noqa: E402
+import test_gaps as tg  # noqa: E402
+
 try:
     import numpy as np
 except ImportError:
     np = None
 if np is not None:
-    import test_joint_calibrate as tj
-    import test_merge_run as mr
-    import test_split as ts
+    profiles, tables, calibrate = load("profiles", "tables", "calibrate")
+
+HS, PERIOD, FP = tg.HS, tg.PERIOD, tg.FP
+X, Y = "stepper_x", "stepper_y"
+VS = [20.0, 40.0, 80.0, 120.0]
+TURN = tg.TURN     # flagged between speeds 40 mm/s apart (test_gaps.py)
+
+
+class Err(Exception):
+    """gcmd.error = printer.command_error, as in Klipper."""
+
+
+class Printer:
+    command_error = Err
+    down = False
+
+    def is_shutdown(self):
+        return self.down
+
+
+class Gcmd(tg.Gcmd):
+    error = Err
+
+
+class Mo:
+    """A measure.Motor as far as the calibration reads it."""
+    period, chip_name, accel = PERIOD, "adxl345", 4000.0
+
+    def __init__(self, name):
+        self.name = self.label = name
+
+    def measurable(self, h, v):
+        return True
+
+
+class Pc:
+    def __init__(self, d, names):
+        self.names, self.harmonics = list(names), list(HS)
+        self.store = tables.TableStore(names, HS, error=Err)
+        self.steppers = {n: tg.Stepper() for n in names}
+        self.results_dir = d
+        # its own directory: the reports can be unwritable without it
+        self.profile_path = os.path.join(d, "cfg", "profile.json")
+        self.idles, self.on_idle = 0, None
+        # restore() of everything (the rollback), counted
+        self.full_restores = 0
+        real = self.store.restore
+
+        def restore(snap):
+            if len(snap) == len(self.names):
+                self.full_restores += 1
+            return real(snap)
+        self.store.restore = restore
+        self.profile_problems = {}
+        self.enabled = self.forced = False
+        self.run_warnings = []
+        self.calibrating = None
+        self.stop_request = False
+        self.last_report = None
+        self.saves, self.fatal_msgs = [], []
+
+    def idle(self):
+        self.idles += 1
+        if self.on_idle:
+            self.on_idle(self.idles)
+
+    def check_profile(self):
+        pass
+
+    clear_recent = check_profile
+
+    def set_progress(self, **k):
+        pass
+
+    def push_recent(self, item):
+        pass
+
+    def problem_text(self):
+        return ""
+
+    def fatal(self, msg):
+        self.fatal_msgs.append(msg)
+
+    def meta(self):
+        return {"time": "2026-12-09 12:00:00"}
+
+    def tables_ids(self):
+        return {n: profiles.tables_id(self.store.tables[n], HS)
+                for n in self.names}
+
+    def save_profile(self, extra=None):
+        data = profiles.build(self.names, HS, self.store.tables,
+                              self.store.provenance, extra)
+        # the previous one stays as profile.prev.json, as in the plugin
+        profiles.backup_previous(self.profile_path, data)
+        # the report a saved profile names must be there already
+        for st in data["steppers"].values():
+            if st.get("source"):
+                assert os.path.exists(os.path.join(
+                    self.results_dir, "calibration-%s.json"
+                    % st["source"])), st["source"]
+        profiles.write_atomic(self.profile_path, data)
+        self.saves.append(data)
+        return self.profile_path
+
+
+def make(d, session, pc=None, names=(X, Y), gain=1.0, turn=TURN, **params):
+    """A Calibration of both motors on the linear plant of test_gaps.py
+    (the real run(): measure_motors, calibrate_motor, finish, the report
+    writer); the motion (begin / end) is a spy, the setup is given."""
+    cal = calibrate.Calibration.__new__(calibrate.Calibration)
+    cal.pc = pc or Pc(d, [X, Y])
+    cal.hs, cal.model, cal.session = list(HS), "table", session
+    cal.gap_points = {}
+    cal.gaps = True
+    cal.gcmd, cal.printer = Gcmd(**params), Printer()
+    cal.names = cal.leaders = list(names)
+    cal.motors = {n: Mo(n) for n in names}
+    cal.run_log, cal.accel_rates, cal.axes = [], {}, {}
+    cal.center, cal.accel = (150.0, 150.0), 4000.0
+    cal.lines, cal.moves = [], []
+    cal.info = cal.lines.append
+    for note in ("current_note", "mode_note", "driver_note", "axes_note"):
+        setattr(cal, note, lambda: None)
+    cal.begin = lambda: cal.moves.append("begin")
+    cal.end = lambda: cal.moves.append("end")
+    cal.plan = lambda m, v, cruise_s=None: (10.0, None)
+    cal.check_ready = lambda: None
+    rng = np.random.RandomState(3)
+    err = {h: cmath.rect(0.004 + 0.006 * rng.random_sample(), 6.28 * rng.random_sample())
+           for h in HS}
+    # 6.0: test_gaps.RESP (only the 69 deg intervals are flagged)
+    G = {h: 6.0 * cmath.rect(3000 + 2000 * rng.random_sample(),
+                             6.28 * rng.random_sample()) for h in HS}
+
+    def run_at(m, v, sgn, delta, cs, active, kind=None):
+        cal.moves.append("run %s %g" % (m.name, v))
+        out = {}
+        for h in HS:
+            e = gain * err[h] * cmath.rect(1.0, turn * v * sgn)
+            out[h] = G[h] * (e + cs.get(h, 0j))
+        return out, 1e-3
+    cal.run_at = run_at
+    return cal
+
+
+def run(cal, speeds_by=None):
+    """Calibration.run() with a given setup: the plans."""
+    plans = {n: tg.plan_of((speeds_by or {}).get(n, VS))
+             for n in cal.leaders}
+    cal.prepare = lambda: plans
+    cal.run()
+    return plans
+
+
+def read(pc, session):
+    with open(os.path.join(pc.results_dir,
+                           "calibration-%s.json" % session)) as f:
+        return json.load(f)
 
 
 @unittest.skipIf(np is None, "numpy needed")
-class OutsideTheLimits(mr.Base if np else unittest.TestCase):
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fresh()
+
+    def fresh(self):
+        """A new results directory (a test with several cases)."""
+        self.d = tempfile.mkdtemp(dir=self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def first(self, **kw):
+        """Both motors calibrated at VS, no gap points: session s1."""
+        if "names" in kw:
+            kw["pc"] = Pc(self.d, list(kw["names"]))
+        cal = make(self.d, "s1", **kw)
+        cal.gaps = False
+        run(cal)
+        return cal.pc
+
+
+@unittest.skipIf(np is None, "numpy needed")
+class OutsideTheLimits(Base):
     def test_other_motor_and_report_survive(self):
         old = self.first()
-        cal = mr.make(self.d, "s2", old, gain=0.8)
+        cal = make(self.d, "s2", old, gain=0.8)
         cal.gaps = False
         before = cal.pc.store.snapshot()
         real = cal.install
 
         def install(m, tables, saved):
-            if m.name == mr.Y:      # two speeds 0.01 mm/s apart
+            if m.name == Y:      # two speeds 0.01 mm/s apart
                 tables = dict(tables)
                 tables[(1, 1)] = [(20.0, 0.001, 0.0), (20.01, 0.02, 0.0)]
             return real(m, tables, saved)
         cal.install = install
-        mr.run(cal)
+        run(cal)
         after = cal.pc.store.snapshot()
-        self.assertNotEqual(after[mr.X], before[mr.X])
-        self.assertEqual(after[mr.Y], before[mr.Y])
-        self.assertEqual(after[mr.X][1]["source"], "s2")
-        self.assertTrue(mr.read(cal.pc, "s2"))
+        self.assertNotEqual(after[X], before[X])
+        self.assertEqual(after[Y], before[Y])
+        self.assertEqual(after[X][1]["source"], "s2")
+        self.assertTrue(read(cal.pc, "s2"))
         text = "\n".join(cal.lines)
         self.assertIn("changes too fast with speed", text)
         self.assertNotIn("no usable point", text)
 
     def test_other_errors_still_roll_back(self):
         old = self.first()
-        cal = mr.make(self.d, "s2", old, gain=0.8)
+        cal = make(self.d, "s2", old, gain=0.8)
         cal.gaps = False
         before = cal.pc.store.snapshot()
 
         def install(m, tables, saved):
-            raise mr.Err("something else")
+            raise Err("something else")
         cal.install = install
-        with self.assertRaises(mr.Err):
-            mr.run(cal)
+        with self.assertRaises(Err):
+            run(cal)
         self.assertEqual(cal.pc.store.snapshot(), before)
-
-
-@unittest.skipIf(np is None, "numpy needed")
-class JointEnd(mr.Base if np else unittest.TestCase):
-    def joint(self):
-        old = self.first()
-        pc = old
-        cal = mr.make(self.d, "j1", pc)
-        cal.__class__ = tj.jc.JointCalibration
-        pc.enabled = False
-        cal.leaders, cal.given_speeds, cal.iterations = cal.names, None, 1
-        cal.own_hs = cal.hs_of = lambda n: list(mr.HS)
-        cal.plan_tests = lambda: [{"m": cal.motors[mr.X], "name": "X",
-                                   "turning": [(mr.X, 1)],
-                                   "center": (0, 0)}]
-        cal.speeds_for = lambda *a: [(20.0, 10.0), (50.0, 10.0)]
-        cal.check_measurable = cal.interp_check = lambda *a: None
-        cal.progress_start = cal.check_stop = lambda *a: None
-        cal.hold_rules = lambda n: ()
-        for m in cal.motors.values():
-            m.u = (1.0, 0.0, 0.0)
-        cal.group_entry = lambda n: None
-        cal.at_speed = lambda v, *a: ({((n, d), h): 0.01 + 0j
-                                       for n in cal.names for d in (0, 1)
-                                       for h in mr.HS}, [])
-        cal.save_result = lambda: (True, "profile")
-        cal.write_json = lambda *a: "report"
-        return cal
-
-    def test_done(self):
-        cal = self.joint()
-        cal.run()
-        for n in cal.names:
-            self.assertEqual(cal.pc.store.provenance[n]["source"], "j1")
-        self.assertTrue(cal.pc.enabled)
-
-    def test_failed_way_back(self):
-        cal = self.joint()
-        before = cal.pc.store.snapshot()
-
-        def end():
-            raise mr.Err("carriage")
-        cal.end = end
-        with self.assertRaises(mr.Err):
-            cal.run()
-        self.assertEqual(cal.pc.store.snapshot(), before)
-        self.assertFalse(cal.pc.enabled)
-
-    def test_failed_last_wait(self):
-        cal = self.joint()
-        before = cal.pc.store.snapshot()
-        real, calls = cal.finish_joint, []
-
-        def finish(*a):
-            def on_idle(_):
-                calls.append(1)
-                if len(calls) == 2:     # the correction is on already
-                    raise mr.Err("shutdown")
-            cal.pc.on_idle = on_idle
-            return real(*a)
-        cal.finish_joint = finish
-        with self.assertRaises(mr.Err):
-            cal.run()
-        self.assertEqual(cal.pc.store.snapshot(), before)
-        self.assertFalse(cal.pc.enabled)
-
-    def test_outside_the_limits(self):
-        cal = self.joint()
-        before = cal.pc.store.snapshot()
-        cal.at_speed = lambda v, *a: ({((n, d), h): (
-            0.001 if v == 20.0 else 0.03) + 0j for n in cal.names
-            for d in (0, 1) for h in mr.HS}, [])
-        cal.speeds_for = lambda *a: [(20.0, 10.0), (20.1, 10.0)]
-        cal.run()
-        self.assertEqual(cal.pc.store.snapshot(), before)
-        self.assertIn("refused", "\n".join(cal.lines))
-
-
-@unittest.skipIf(np is None, "numpy needed")
-class SplitLittleImprovement(unittest.TestCase):
-    """A corrected pair that keeps more than 3 um and half of its vibration:
-    the fit missed (Phoenix MINI, 28 -> 17 um)."""
-
-    def measure(self, left):
-        plant = ts.unlike_plant()
-        for h in ts.HS:
-            plant.H0[h] *= 1500.0
-            plant.H1[h] *= 1500.0
-        real = plant.z
-
-        def z(const):
-            out, base = real(const), real({})
-            # no set of corrections gets below 'left' of the vibration
-            return {h: out[h] if abs(out[h]) > left * abs(base[h])
-                    else left * base[h] for h in ts.HS}
-        plant.z = z
-        m, cal = ts.motor(), ts.make_cal(plant)
-        sh = ts.split_calibrate.Shifter(cal, m)
-        return ts.split_calibrate.Point(cal, m, sh, ts.V, 10.0).measure()
-
-    def test_gate(self):
-        for res in self.measure(0.7).values():
-            for h, r in res.items():
-                rest = math.hypot(*[ts.measure.displacement_um(
-                    x, h, ts.V, ts.PERIOD) for x in r["resid"]])
-                poor = rest > 3.0 * math.sqrt(2)    # 70 % is left of all
-                self.assertEqual(r["ok"], not poor, (h, rest, r["why"]))
-                if poor:
-                    self.assertEqual((r["why"], r["use"]),
-                                     ("little improvement", (False, False)))
-            self.assertFalse(res[1]["ok"])
-            self.assertTrue(res[4]["ok"])           # small: kept
-
-    def test_good_points_stay(self):
-        for res in self.measure(0.2).values():
-            for h, r in res.items():
-                self.assertTrue(r["ok"], (h, r["why"]))
 
 
 if __name__ == "__main__":

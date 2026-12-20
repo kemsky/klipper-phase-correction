@@ -1,5 +1,5 @@
 """Weak H1 at low speed: probed once more with a larger probe on a longer
-cruise (Calibration.weak_retry), in the normal and the WARM=1 path.
+cruise (Calibration.weak_retry).
 
 The real point_retry() / point_steps() / check_refine() run against a
 linear plant (run_at replaced) whose noise falls with the stroke length.
@@ -20,9 +20,7 @@ except ImportError:
     np = None
 
 if np is not None:
-    (_, _, _, _, _, _, _, measure, _, _, calibrate) = load(
-        "accel", "groups", "mslut", "actuators", "raw", "speeds", "plots",
-        "measure", "metrics", "models", "calibrate")
+    calibrate = load("calibrate")
 
 HS = [1, 2, 4, 8]
 V = 20.0            # H1 at 25 Hz: 12.4 mm/s^2 is 0.5 um
@@ -32,13 +30,9 @@ NOISE = 3.0         # at the short stroke; falls with sqrt(length)
 
 class M:
     name, label, period = "stepper_x", "stepper_x", 0.8
-    members = ["stepper_x"]
 
     def measurable(self, h, v):
         return True
-
-    def member_cs(self, name, cs):
-        return cs
 
 
 class Pc:
@@ -55,7 +49,7 @@ def make(g1=1000.0, e1=0.02):
     """H1: |G| * 10 mrad = 10 < 4 * 3 (weak on the short stroke); with
     25 mrad on the long one 25 > 4 * 1.73."""
     cal = calibrate.Calibration.__new__(calibrate.Calibration)
-    cal.pc, cal.hs, cal.axes3d = Pc(), list(HS), False
+    cal.pc, cal.hs = Pc(), list(HS)
     cal.lines = []
     cal.info = cal.lines.append
     cal.runs = []
@@ -110,24 +104,6 @@ class WeakRetry(unittest.TestCase):
         self.assertFalse(res[1]["ok"])
         self.assertEqual(res[1]["why"], "weak probe response")
         self.assertEqual(res[1]["weak_retry"], "failed")
-
-    def test_warm_skip_retried(self):
-        # WARM=1: last time's weak skip is measured again with the long
-        # probe; the other harmonics warm start as usual
-        cal, err = make()
-        prior = {h: g for h, g in {
-            2: cmath.rect(4000, -0.4), 4: cmath.rect(6000, 2.2),
-            8: cmath.rect(8000, -2.5)}.items()}
-        prior[1] = "weak probe response (previous calibration)"
-        cal.prior = {"stepper_x": {(V, 1): prior}}
-        res = self.run_point(cal)
-        kinds = [k for k, _ in cal.runs]
-        self.assertEqual(kinds[:2], ["warm", "check"])
-        self.assertEqual([d for k, d in cal.runs if k == "probe"], [LONG] * 4)
-        self.assertTrue(res[1]["ok"], res[1]["why"])
-        self.assertIs(res[1]["weak_retry"], True)
-        for h in (2, 4, 8):
-            self.assertTrue(res[h]["warm"])
 
 
 @unittest.skipIf(np is None, "numpy not installed")

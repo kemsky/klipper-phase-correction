@@ -1,379 +1,394 @@
-<p align="center">
-  <img src="docs/img/banner.webp" width="880" alt="klipper-phase-correction: step-timing phase correction for Klipper and Kalico">
-</p>
+# Phase correction for the Creality K1 series
 
-<h3 align="center">Take the microstep buzz out of your X/Y motors.</h3>
+K1 edition of [klipper-phase-correction](https://github.com/tetsu97/klipper-phase-correction):
+step-timing phase correction for the X and Y motors of a Creality K1, K1 Max,
+K1C or K1 SE on the stock K1 series Klipper.
 
-<p align="center">
-  Removes 57–94 % of the motor vibration, one cause of fine vertical banding (VFA), on the 15 printers tested so far.<br>
-  About 20 minutes from the Mainsail panel, then you measure the difference on your own printer.<br>
-  No firmware flashing, no new hardware: Trinamic drivers and the accelerometer you use for input shaping.
-</p>
+Stepper motors do not follow the commanded microstep angle perfectly: the
+rotor runs a little ahead or behind, periodically, with every electrical
+cycle. That ripple shakes the toolhead and is one cause of fine vertical
+banding on walls. The plugin measures the ripple with the printer's own
+accelerometer and cancels it by shifting when each STEP pulse lands.
+Nothing is flashed; with the correction switched off the step stream is
+bit-identical to stock. How it works, what it achieves and what it cannot
+do is described by the [upstream project](https://github.com/tetsu97/klipper-phase-correction#readme);
+this text covers what is different on the K1.
 
-<p align="center">
-  <a href="https://github.com/tetsu97/klipper-phase-correction/releases"><img alt="release" src="https://img.shields.io/github/v/release/tetsu97/klipper-phase-correction"></a>
-  <img alt="status: public test release" src="https://img.shields.io/badge/status-public%20test%20release-orange">
-  <img alt="Kalico v2026.11+" src="https://img.shields.io/badge/Kalico-v2026.11%2B-blue">
-  <img alt="Klipper v0.14+" src="https://img.shields.io/badge/Klipper-v0.14%2B-blue">
-  <a href="LICENSE"><img alt="license GPLv3" src="https://img.shields.io/badge/license-GPLv3-green"></a>
-</p>
+> [!IMPORTANT]
+> **Status: installs, loads and calibrates on a real K1 Max.** In Docker
+> with the real K1 series Klipper and
+> the stock printer configs of all four models: the plugin loads, a
+> disabled plugin leaves the step stream exactly as stock, the correction
+> changes the step timing as intended (also through input shapers, homing
+> macros and `FORCE_MOVE`), and a **calibration finds a known motor error
+> through the real motion pipeline: with a simulated accelerometer the
+> verification reports 8 % and 9 % of the motor vibration left**
+> ([tests](#testing)). On one real K1 Max, `install.sh` installs and
+> removes the plugin and restarts Klipper through the printer's own
+> service script; Klipper comes up with the plugin, which reads the
+> TMC2226 drivers over the UART; the unit tests pass on the printer
+> itself. A real `PHASE_CORRECTION_CALIBRATE` on that printer takes about
+> 25 minutes and ends with the correction enabled. A real
+> `PHASE_CORRECTION_VERIFY` there (240 runs over 4.9 to 136.5 mm/s motor
+> speed) measured **66 % (X) and 75 % (Y) less motor vibration** on
+> average; between 10 and 65 mm/s Y lost 49 % to 92 % and X 57 % to 86 %
+> (14 % at 31 mm/s), and nothing was left of it at the top speed
+> ([the table](#use)). **Not verified:** whether that shows in a print,
+> the 230400 baud links under load in a print, the CPU load while
+> printing.
 
-<p align="center">
-  <a href="#results">Results</a> •
-  <a href="#how-it-works">How it works</a> •
-  <a href="#will-it-work-on-my-printer">Compatibility</a> •
-  <a href="#quick-start">Quick start</a> •
-  <a href="#help-test-it">Help test it</a> •
-  <a href="#faq">FAQ</a> •
-  <a href="#documentation">Docs</a>
-</p>
+## What is different on the K1
 
-Stepper motors do not follow the commanded microstep angle perfectly: the rotor runs a
-little ahead or behind, periodically, with every electrical cycle. That ripple shakes the
-toolhead and is one cause of fine vertical banding (VFA) on walls. Prusa cancels it with
-phase stepping. This plugin applies the same kind of correction on Klipper printers with
-Trinamic drivers and an accelerometer, through step timing instead of coil currents.
-
-> [!NOTE]
-> **Public test release.** Results so far are accelerometer measurements, one A/B print
-> and one sound measurement. [Test reports](#help-test-it) are very welcome, including
-> "it did not help".
-
-## Results
-
-<p align="center">
-  <img src="docs/img/print-ab-closeup.jpg" width="880"
-       alt="The same facet of a test print without the correction (a diagonal woven texture) and with it (plain lines)">
-  <br>
-  <sub>The same facet of a test print: without the correction a diagonal, woven texture
-  from the motors' ripple; with it only the layer lines. A tester's Voron 2.4 350
-  (TMC2240, outer wall 50 mm/s). <a href="docs/results.md#print-comparison-voron-24-350-8-dec-2026">More photos and why only some facets show it</a>.</sub>
-</p>
-
-The numbers below are **motor vibration**: the vibration at the motor's own frequencies,
-the part the plugin targets, measured with the accelerometer by `PHASE_CORRECTION_VERIFY`
-(randomised ON/OFF pairs, 20–280 mm/s motor speed). **All vibration** also contains the
-frame's resonances and everything else the accelerometer sees.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/img/results-dark.png">
-    <img src="docs/img/results-light.png" width="880"
-         alt="Voron Trident, motor vibration over motor speed with the correction off and on: motor A −84 %, motor B −91 %">
-  </picture>
-</p>
-
-The developer's Voron Trident: the biggest gains are at 20–70 mm/s, outer-wall speeds
-(motor A at 40 mm/s from 9.6 to 1.0 µm, motor B at 20 mm/s from 11.5 to 1.0 µm).
-
-### You can hear it
-
-**Turn the sound on, but start low:** the first half is a loud motor buzz, then the
-correction switches on.
-
-https://github.com/user-attachments/assets/bbfb1d0b-34ca-45f6-be2c-7b14bc94c28e
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/img/sound-dark.png">
-    <img src="docs/img/sound-light.png" width="880"
-         alt="Voron Trident, loudness over toolhead speed with the correction off and on: up to 6.5 dB(A) quieter in X, up to 9.9 dB(A) in Y">
-  </picture>
-</p>
-
-The same Voron Trident in front of a measurement microphone. At 64 mm/s its Y moves are
-9.9 dB(A) quieter, roughly half as loud. What goes away is the low buzz; the whine above
-1 kHz stays. At 20 mm/s the printer is close to the room noise and there is little to
-gain.
-
-<sub>Measured with a Sonarworks XREF20 measurement microphone (with its own calibration
-file) on a Focusrite Scarlett Solo 4th Gen.
-<a href="docs/results.md#sound-voron-trident-11-dec-2026">All numbers and how it was measured</a>.</sub>
-
-**Community test reports**, a selection:
-
-| Printer | Driver | Motor vibration removed (motor A / B) | All vibration ≥20 Hz | Report |
-|---|---|---|---|---|
-| Monolith Zero 120, CoreXY, Kalico | TMC5160, 32 microsteps | −94 % | −48 % | [#12](https://github.com/tetsu97/klipper-phase-correction/issues/12) |
-| Voron 2.4 350 Monolith 2WD, CoreXY, Klipper | TMC2240, 32 microsteps | −93 / −93 % | −45 / −39 % | [#24](https://github.com/tetsu97/klipper-phase-correction/issues/24) |
-| Trident 300 Monolith AWD (4 motors), CoreXY, Kalico | TMC5160 external, 32 microsteps | −91 / −94 % (pairs) | −56 / −61 % | [#1](https://github.com/tetsu97/klipper-phase-correction/issues/1) |
-| Voron 2.4 300, CoreXY, Klipper | TMC2209 | −85 / −89 % | −13 / −14 % | [#21](https://github.com/tetsu97/klipper-phase-correction/issues/21) |
-| Sovol SV08, CoreXY, Kalico | TMC2209, 64 microsteps | −71 % | −11 % | [#5](https://github.com/tetsu97/klipper-phase-correction/issues/5) |
-| Voron 2.4 350, CoreXY, Kalico | TMC2209, 32 microsteps | −60 / −57 % | −7 / −10 % | [#2](https://github.com/tetsu97/klipper-phase-correction/issues/2) |
-
-All reports, how to read the numbers, repeatability and low speeds:
-[results](docs/results.md).
-
-## How it works
-
-1. **The motor is not perfect.** The rotor runs a little ahead of or behind the commanded
-   microstep, repeating every electrical cycle (4 full steps).
-2. **It shakes the toolhead** at whole multiples of that cycle's frequency, which rises
-   with speed; near a frame resonance that is one cause of fine vertical banding (VFA).
-3. **Measure it.** One motor at a time, at 10–280 mm/s, with the printer's own accelerometer.
-4. **Cancel it with step timing.** The plugin shifts when each STEP pulse lands, by the
-   inverse of the measured error. Nothing is flashed.
-
-<p align="center">
-  <a href="docs/img/how-it-works-light.png">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/img/how-it-works-dark.png">
-    <img src="docs/img/how-it-works-light.png" width="880"
-         alt="Four steps: the motor's periodic error, the vibration it causes, measuring it with the accelerometer, cancelling it with step timing">
-  </picture>
-  </a>
-  <br><sub>Click the picture for full size.</sub>
-</p>
-
-With the correction disabled, the step output is bit-identical to stock.
-[More: how it works](docs/how_it_works.md)
-
-## What this plugin does, and what it leaves alone
-
-It changes one thing: the timing of the STEP pulses of the X/Y motors, by
-a few microseconds, so the motor's own wobble cancels out. Everything else
-stays as you set it up.
-
-* **TMC autotune** has a different job. It sets up the driver: current,
-  chopper timing, CoolStep. This plugin does not change any of that, so the
-  two work together. Tune the drivers first, then calibrate this plugin on
-  top of that setup.
-* **Input shaping** has a different job too. It deals with the frame ringing
-  after a change of direction. Run `SHAPER_CALIBRATE` first, as usual.
-* **Why it reads your driver settings.** The wobble depends on the driver
-  setup. At startup the plugin reads the driver registers and compares them
-  with the ones from the calibration. If one differs, it switches the
-  correction off for that motor and tells you to recalibrate.
-* **It only reads them.** In normal use, calibration and verification
-  included, the plugin never writes a driver register. The exceptions are
-  experimental commands you run on purpose: `PHASE_CORRECTION_CALIBRATE_LUT`
-  and a verification with a `lut` arm write the driver's microstep table,
-  and the debug command `PHASE_CORRECTION_DIRECT_TEST` switches a driver
-  mode while it runs.
-
-Some console notes mention a driver setting, for example a data sheet
-remark about a Klipper default. They describe your setup. They are not bugs
-in Klipper or in klipper_tmc_autotune, so please don't report them there.
-Notes that start with `info:` need nothing from you; `advice:` is optional;
-`WARNING:` means the correction is off or a result is not reliable, and the
-message says what to do. [Troubleshooting](docs/troubleshooting.md) explains
-each one.
-
-## Will it work on my printer?
-
-| | Needs | Status |
+| | Upstream plugin | K1 edition |
 |---|---|---|
-| Firmware | Kalico v2026.11+ or Klipper v0.14+ | Kalico and Klipper **tested** on printers |
-| X/Y drivers | Trinamic with SPI or UART register access | TMC5160 **tested**; TMC2209 and TMC2240 tested by users; TMC2130/2160/5262/2208/2224/2225/2660 expected to work |
-| Kinematics | cartesian, CoreXY, hybrid CoreXY | CoreXY and hybrid CoreXY IDEX (with AWD) **tested**; cartesian expected to work |
-| Accelerometer | anything that works with `SHAPER_CALIBRATE` | ADXL345 **tested**; LIS2DW, MPU-xxxx, Beacon expected to work |
+| Klipper | Klipper v0.14+ / Kalico (step generator `motion_queuing`) | Creality's K1 series Klipper (Klipper of 2023), Python 3.8 |
+| How the correction is attached | a wrapper inside the step generator's `syncemitter` | the wrapper **is** each corrected stepper's kinematics object, brought in line before every step generation |
+| MCU link | USB / CAN: rarely a limit | **230400 baud UART** (about 17.6 KB/s budgeted): the corrected step data reaches that at about 300 mm/s; a link guard coarsens the compression above ([Link budget](#link-budget)) |
+| Step compression | 2 µs | 4 µs by default (keeps about 90 % of the correction by upstream's measurement, about two thirds of the step data) |
+| Drivers | many Trinamic drivers | TMC2226 over UART (`[tmc2209 stepper_x]` in the stock config) |
+| Chopper mode | usually spreadCycle | **stealthChop at every speed after a restart** (`stealthchop_threshold: 0`); `Qmode_exit` switches to spreadCycle. The correction is refused in the other mode ([Chopper mode](#chopper-mode)) |
+| Interface | G-code, web panel, API, report relay | G-code (`PHASE_CORRECTION_*`), the object's status; no web panel, no Moonraker needed |
+| Homing | Klipper's G28 | X/Y through Klipper's homing (muted while homing); the K1 start-up macros use `FORCE_MOVE`, which is never corrected |
 
-**Not possible:** drivers without register access (A4988, DRV8825, external drivers wired
-for STEP/DIR only) and delta-type kinematics. Only the X/Y motors are corrected. The host
-needs `gcc` and `numpy` in the klippy environment (the installer checks).
-Full list and recommendations (spreadCycle, `[autotune_tmc]`, microsteps):
-[supported hardware](docs/hardware.md).
+## Requirements
 
-## Quick start
+* A K1 series printer on the **K1 series Klipper** it ships with (the
+  2023 Klipper that Creality maintains for the K1, K1 Max, K1C and K1 SE).
+  The step generator of other Klipper and Kalico versions is refused at
+  start; for those use the upstream plugin.
+* A computer with Docker and SSH for the install.  A K1 has no C compiler,
+  so `./install.sh --host` builds the plugin's small C helper (`phase_sk.c`)
+  for the CPU of the K1 there and pushes it with the plugin.  `CROSS=`
+  names a mipsel cross gcc instead of Docker; with a compiler on the
+  printer (e.g. from Entware) the plugin builds the helper itself at the
+  first start.
+* `numpy` in Klipper's Python, for the calibration and the verification
+  only (the same requirement as Klipper's own `SHAPER_CALIBRATE`).  Without
+  it the plugin loads and the correction works with an existing profile;
+  `PHASE_CORRECTION_CALIBRATE` and `_VERIFY` cannot run.  The K1 Max tested
+  has numpy 1.16.4, which came with Helper-Script.
+* The stock config's accelerometer: `[adxl345]` on the nozzle MCU and
+  `[resonance_tester]`. Both are in the stock `printer.cfg`.
+* SSH access as root.  No Moonraker, Mainsail or Fluidd is needed.
 
-1. **Install** (links the plugin into Klipper/Kalico, registers it with Moonraker's update
-   manager, adds the web panel; `--no-panel` skips the panel):
+A K1 has BusyBox only: no `bash`, no `gcc`, no `systemctl`.  `install.sh`
+is written for that `/bin/sh` and asks the running Klipper through its
+Unix socket itself.  `./install.sh --check --host root@<printer>` says
+what is missing on yours; it changes nothing.
 
-   ```bash
-   cd ~ && git clone https://github.com/tetsu97/klipper-phase-correction.git && ./klipper-phase-correction/install.sh
-   ```
+## Install
 
-2. **Add to `printer.cfg`:**
+From a computer that reaches the printer over SSH:
+
+```bash
+./install.sh --check --host root@192.168.1.100    # what is missing: changes nothing
+./install.sh --host root@192.168.1.100            # install
+./install.sh -u --host root@192.168.1.100         # remove it again: Uninstall below
+```
+
+`./install.sh --host` cross-builds the C helper (a Docker image with a
+mipsel gcc, about a minute the first time), pushes the plugin over SSH to
+`/usr/data/k1-phase-correction` (SSH asks for the password) and then, on
+the printer:
+
+1. makes the symlink `/usr/share/klipper/klippy/extras/phase_correction`;
+2. adds to `/usr/data/printer_data/config/printer.cfg`, before Klipper's
+   `SAVE_CONFIG` block (Klipper rewrites everything after that block):
 
    ```ini
    [phase_correction]
    steppers: stepper_x, stepper_y
    ```
 
-3. **Restart the Klipper service** while nothing is printing: Mainsail *Power* menu →
-   *Service Control* → *Klipper* → *Restart*, or `sudo systemctl restart klipper`.
-   (A plain `RESTART` may report `Section 'phase_correction' is not a valid config section`.)
+   and keeps a copy of the file as it was next to it;
+3. restarts Klipper with the printer's own service script
+   (`/etc/init.d/S55klipper_service`), waits until it is up and shows what
+   the plugin logged.
 
-> [!TIP]
-> **Finish the driver setup first and turn CoolStep off on X/Y.** With
-> [klipper_tmc_autotune](https://github.com/andrewmcgr/klipper_tmc_autotune): `semin: 0`
-> in `[autotune_tmc stepper_x]` and `[autotune_tmc stepper_y]`; without it remove
-> `driver_SEMIN`. A later change of current, microsteps or chopper switches the correction
-> off until it is set back or you recalibrate. [Why](docs/hardware.md)
+`PHASE_CORRECTION_STATUS` answers when the section is loaded.  The script
+changes nothing and restarts nothing while a print runs, nor when the
+service script would replace `printer.cfg` (Creality's start script does
+that when the file's `Version` header differs from the vendor's config);
+`--force` overrides both, `--no-restart` leaves the running Klipper
+alone.  If Klipper does not come up with the plugin, the plugin is
+removed again and Klipper restarted a second time.  A second
+`./install.sh --host` on an unchanged, running installation does not
+restart Klipper.
 
-> [!WARNING]
-> The calibration moves the toolhead across the bed at up to 280 mm/s motor speed.
-> * Clear the **whole bed** first.
-> * It cannot be paused; the panel's *Stop after this point* (or an emergency stop) ends it and keeps the previous calibration.
-> * It replaces the previous calibration (kept as a backup: `PHASE_CORRECTION_RESTORE`) and switches the correction on.
+Exit codes: 0 done, 1 failed, 2 wrong call, 3 nothing done because a print
+runs or the config would be replaced.
 
-4. **Calibrate:** open **Phase correction** in the Mainsail sidebar. The first time, a
-   short guide explains what will happen; nothing moves until you confirm. Home the
-   printer, then **Calibrate** with *Verify afterwards* ticked: about 20 minutes for two
-   motors (12 to calibrate, 7 for the ON/OFF check with graphs).
+On the printer itself (`sh install.sh` in a copy of this repository) the
+same runs without the pushing.  It needs the C helper in the copy
+(`phase_correction/phase_sk-<hash>.so`, which `--host` leaves in its
+checkout) or a compiler on the printer.
 
-<p align="center">
-  <img src="docs/img/panel-overview.png" width="720" alt="Web panel Overview with the next step, status and the Calibrate button">
-</p>
+### Uninstall
 
-<details>
-<summary>The same from the console</summary>
+From the same computer:
 
-```gcode
-G28                             ; all axes
-PHASE_CORRECTION_CALIBRATE      ; ~12 min for two motors
-PHASE_CORRECTION_VERIFY         ; optional, ~7 min, ON/OFF check with graphs
+```bash
+./install.sh -u --host root@192.168.1.100            # link and config section
+./install.sh -u --purge --host root@192.168.1.100    # also the pushed files
 ```
 
-</details>
+Or in an SSH shell on the printer, with the copy of the script the
+install left there:
 
-That is all: the profile loads and the correction switches on at every start. To undo,
-remove the `[phase_correction]` section and the printer is stock again.
+```bash
+sh /usr/data/k1-phase-correction/install.sh -u
+```
 
-**Updates** come like Klipper's or Mainsail's, through Moonraker's update manager while
-the printer is idle (press refresh first; it looks by itself only every few weeks). The
-release notes say when a recalibration is needed; usually it is not.
-[Installation, updates, uninstall](docs/installation.md)
+Either removes the symlink, takes `[phase_correction]` out of
+`printer.cfg` (a section written by hand is commented out, never deleted)
+and restarts Klipper through the service script, then checks that it is
+up without the plugin.  Nothing changes while a print runs.  Afterwards
+`PHASE_CORRECTION_STATUS` is an unknown command again and the printer
+moves as stock.
 
-## Web panel
+What stays, and how to remove it:
 
-<p align="center">
-  <img src="docs/img/panel-verify.png" width="720" alt="Web panel: verification report with off/on curves, change per speed and spectra">
-</p>
+* **The calibration** -- the profile and the reports -- in
+  `/usr/data/printer_data/config/phase_correction/`.  A later install
+  uses it again.  To erase it:
+  `rm -r /usr/data/printer_data/config/phase_correction`
+* **Copies of `printer.cfg`** from before the script changed it,
+  `printer.cfg.before-phase_correction.<date>` next to it.  Delete them
+  when you no longer want them.
+* **The pushed files** (the plugin and the script) in
+  `/usr/data/k1-phase-correction`, without `--purge`.
 
-Live progress while calibrating, interactive reports, and enable / verify / calibrate
-buttons, as its own item in the Mainsail sidebar (or at
-`http://<printer>/server/phase-correction/`). Its *How it works* tab draws the correction
-live from your own profile. [Web panel](docs/web_panel.md) ·
-[KlipperScreen menu](docs/klipperscreen.md)
+`--no-restart` removes the link and the section and leaves the running
+Klipper alone; the plugin then stays loaded until Klipper's next
+restart.  `--force` restarts although a print runs.  Exit codes as
+above.
 
-## Commands
+## Use
+
+1. **Home** the printer (`G28`) and clear the bed: the calibration moves
+   the toolhead across it at up to 450 mm/s, along the diagonals of the
+   motors. It cannot be paused; `PHASE_CORRECTION_STOP` (or the emergency
+   stop) ends it and keeps the previous calibration.
+2. **Calibrate**, about 12 minutes for two motors:
+
+   ```gcode
+   PHASE_CORRECTION_CALIBRATE
+   ```
+
+   The new tables are saved as `phase_correction/profile.json` next to
+   `printer.cfg` and the correction is switched on.
+3. **Verify**, about 7 minutes: a randomised ON/OFF comparison that tells
+   how much of the motor vibration is really gone on your printer:
+
+   ```gcode
+   PHASE_CORRECTION_VERIFY
+   ```
+
+That is all: the profile loads and the correction switches on at every
+start, once the printer is homed.
+
+What the verification measured on the K1 Max tested (0.9° motors at 16
+microsteps, mzv input shapers; 240 runs, 3 repeats; motor vibration in
+µm RMS of the motor harmonics, off -> on, with the 95 % interval):
+
+| Motor speed | X | Y |
+|---|---|---|
+| 5 mm/s | 4.61 -> 0.90 (-81 %) | 4.28 -> 1.14 (-74 %) |
+| 10 mm/s | 3.97 -> 0.57 (-86 %) | 3.60 -> 0.30 (-92 %) |
+| 21 mm/s | 1.58 -> 0.74 (-57 %) | 1.78 -> 0.49 (-73 %) |
+| 45 mm/s | 0.50 -> 0.22 (-57 %) | 0.65 -> 0.19 (-70 %) |
+| 65 mm/s | 0.44 -> 0.19 (-63 %) | 0.61 -> 0.31 (-49 %) |
+| 94 mm/s | 0.23 -> 0.20 (-10 %) | 0.39 -> 0.25 (-36 %) |
+| 136 mm/s | 0.12 -> 0.15 (+25 %, not significant) | 0.16 -> 0.21 (+32 %) |
+| average | 1.56 -> 0.53 (**-66 %**) | 1.56 -> 0.38 (**-75 %**) |
+| all vibration from 20 Hz | 2.12 -> 1.60 (-24 %) | 1.58 -> 0.99 (-38 %) |
+
+Read with its caveats: below 31 mm/s (X) and 10 mm/s (Y) the first
+harmonic is under the accelerometer's noise; the accelerometer dropped
+samples during strokes; and the UART link could not carry the full
+correction during the calibration (the step compression had to be raised
+to 25 µs), so the tables at the top speeds are the least founded -- and
+that is where the correction stops helping.
 
 | Command | What it does |
 |---|---|
-| `PHASE_CORRECTION_CALIBRATE` | Measure, save the profile, enable the correction |
-| `PHASE_CORRECTION_VERIFY` | Randomised ON/OFF check with graphs |
-| `PHASE_CORRECTION_TRIM` | Experimental: a 2-minute check of the correction's size, e.g. warm in `PRINT_START` (`ALLOW_PRINT=1`); keeps a new gain only if it measurably helps |
-| `PHASE_CORRECTION_STATUS` | State, tables, speed range, driver checks |
-| `PHASE_CORRECTION_ENABLE` / `DISABLE` | Switch on / off until the next restart |
-| `PHASE_CORRECTION_RESTORE` | Bring back the previous calibration |
+| `PHASE_CORRECTION_CALIBRATE` | measure the motors, save the profile, enable. `[STEPPER=] [SPEEDS=mm/s,..] [HARMONICS=1,2,4] [MODEL=table\|static] [GAPS=0\|1]` |
+| `PHASE_CORRECTION_VERIFY` | ON vs OFF with confidence intervals. `[STEPPER=] [SPEEDS=] [REPEATS=3] [ARMS=off,on] [SWEEP=1]` |
+| `PHASE_CORRECTION_STATUS` | state, tables, angle reference, link guard. `MSCNT=1` reads the driver counters |
+| `PHASE_CORRECTION_ENABLE` / `DISABLE` | on / off until the next restart (`FORCE=1` ignores a profile mismatch; `ALLOW_PRINT=1` allows a short pause in a print) |
+| `PHASE_CORRECTION_STOP` | end the running calibration or verification before its next point |
+| `PHASE_CORRECTION_RESTORE` | swap the profile with the previous one (`profile.prev.json`, kept by every calibration) |
+| `PHASE_CORRECTION_SAVE` / `LOAD` | write / load the profile. `SAVE ADOPT=1` accepts the current driver setup for the tables |
+| `PHASE_CORRECTION_SET`, `TABLE`, `REF` | only with `debug: True`: set tables by hand (tests) |
 
-Also: an OFF/ON comparison in [Shake&Tune](https://github.com/Frix-x/klippain-shaketune)'s
-vibrations profile ([docs](docs/shaketune.md)) and experimental tools. All commands and
-options: [calibration and verification](docs/calibration.md#other-commands),
-[configuration](docs/configuration.md).
+For clients of Klipper's status objects (Moonraker and what runs on it)
+the object is `phase_correction` (`enabled`, `active`, `progress`, `link`,
+...), and `POST /printer/phase_correction/stop` stops a measurement.
 
-## Help test it
+The speeds are **motor** speeds in mm/s of travel along one motor
+(electrical period 1.44 mm on the K1, K1 Max and K1 SE, 0.8 mm on the K1C).
 
-1. Install, calibrate and run `PHASE_CORRECTION_VERIFY`. A result without improvement, or
-   an error, is as useful as a good one.
-2. If you can, run `PHASE_CORRECTION_VERIFY` again a day later without recalibrating.
-3. Send the result:
-   * **web panel**, no account: *Past tests* → tick the tests → **Report**, then **only to
-     the developer** (private) or **public on GitHub** (after a check);
-   * **GitHub:** [open a test report](https://github.com/tetsu97/klipper-phase-correction/issues/new?template=test-report.yml)
-     with the newest `verify-*.json` (+ `.png`); *Report* → *Save ZIP* in the panel packs
-     them;
-   * **Voron Discord:** the **klipper-phase-correction** thread in the **#voc_works** forum
-     (VOC section) of the [Voron Discord](https://discord.gg/voron), for questions and
-     quick results.
+### Chopper mode
 
-**Issues and Discord are public.** `klippy.log` contains your whole `printer.cfg`: remove
-passwords, API keys and tokens before you attach it (the panel's *Report* cuts it down
-to the motor, driver and accelerometer sections and points out anything that looks like a
-token). What to attach for an error: [reporting a problem](docs/troubleshooting.md#reporting-a-problem).
+The motor error differs between stealthChop and spreadCycle, and the
+calibration stores which one it measured (with current, microsteps and the
+other driver fields). After a restart the stock config runs stealthChop at
+every speed; after `Qmode_exit` the drivers are in spreadCycle at the
+configured current until the next restart. The plugin notices and switches
+the correction off for a motor whose mode does not match its calibration,
+with the reason in the console and in `PHASE_CORRECTION_STATUS`.
 
-**Most wanted:**
-- more TMC2209 / TMC2240 (UART) printers
-- mainline Klipper on CoreXY printers
-- cartesian and bed-slinger printers
-- other accelerometers (LIS2DW, MPU-xxxx, Beacon)
-- print comparisons (`tools/vfa_test.py`, [tools](docs/tools.md))
+* Calibrate in the mode you print in. To print in spreadCycle set
+  `stealthchop_threshold: 999999` in `[tmc2209 stepper_x]` and
+  `[tmc2209 stepper_y]`, restart and calibrate again. Upstream recommends
+  spreadCycle for printing.
+* Keep CoolStep off on X/Y (the stock config has it off: no `driver_SEMIN`
+  in the `[tmc2209 ...]` sections). It lowers the current with the load,
+  and the motor error changes with the current.
+* `Qmode` (quiet mode) switches X/Y to stealthChop at 1.0 A during a
+  print. A difference that lasts more than 10 s in a print counts: the
+  correction then fades out without a pause and comes back after
+  `Qmode_exit`.
 
-## FAQ
+## Link budget
 
-### Does it replace input shaping?
+The K1 talks to its MCUs over 230400 baud UART: about 20.7 KB/s, 17.6 KB/s
+budgeted. Stock moves cost almost nothing (constant step intervals compress
+to a few messages), the correction costs: the step intervals are modulated,
+so step compression needs many more `queue_step` messages. Measured in
+batch mode with a typical correction (H1, H2, H4), one diagonal move, X and
+Y together (`tests/k1.sh budget`):
 
-No. Input shaping suppresses frame resonances excited by the motion; this plugin removes a
-source of excitation in the motors themselves. Run `SHAPER_CALIBRATE` first, as usual.
+| toolhead speed | stock | tolerance 2 µs | **4 µs (default)** | 8 µs | 25 µs (correction on, stock tolerance) |
+|---|---|---|---|---|---|
+| 50 mm/s | 0.0 KB/s | 8.1 | 5.9 | 5.6 | 3.0 |
+| 100 mm/s | 0.1 | 11.8 | 10.3 | 5.9 | 5.9 |
+| 150 mm/s | 0.1 | **17.7** | 11.8 | 8.9 | 2.6 |
+| 200 mm/s | 0.2 | 19.8 | 11.8 | 11.8 | 3.1 |
+| 250 mm/s | 0.3 | 22.0 | 14.7 | 14.7 | 4.7 |
+| 300 mm/s | 0.3 | 23.5 | **17.6** | 16.3 | 4.6 |
+| 400 mm/s | 0.8 | 25.8 | 23.1 | 11.2 | 8.8 |
+| 500 mm/s | 1.0 | 28.8 | 28.4 | 14.5 | 14.0 |
 
-### Does it conflict with TMC autotune?
+Bold: the budget. With the default the correction is complete up to about
+300 mm/s toolhead speed (about 210 mm/s per motor). Faster than that the
+**link guard** raises the compression tolerance of the corrected steppers
+step by step instead of letting the link overflow ("Timer too close"),
+which keeps part of the correction; `PHASE_CORRECTION_STATUS` shows the
+link's rate, budget and tolerance. A print with slower outer walls than
+inner walls (the usual case) therefore gets its full correction where it
+matters. A pure X or Y move turns both motors at half the toolhead speed
+and needs less than the diagonal.
 
-No. Autotune sets up the drivers; this plugin only moves the step timing
-and reads the driver settings to know when a calibration no longer fits.
-Run both: autotune first, then calibrate. If you change an autotune option
-later, recalibrate. [What the plugin leaves alone](#what-this-plugin-does-and-what-it-leaves-alone)
+`compression_error:` sets the tolerance (0.5 to 25 µs): 2 for the full
+correction on slow prints, a larger value for fast ones.
 
-### Is it safe for homing and printing?
+## Configuration
 
-At standstill the correction is zero, and it fades in only from about 0.5 mm/s motor
-speed. Homing and probing moves are never corrected, so endstop and probe triggers are not
-shifted. Switching it on or off and the measurements are refused during a print unless you
-ask for it (`ALLOW_PRINT=1`). [Safety properties](docs/how_it_works.md#safety-properties)
+All options of `[phase_correction]` with their defaults:
 
-### What if I change motor current or driver settings?
+```ini
+[phase_correction]
+steppers: stepper_x, stepper_y     # the motors to correct
+harmonics: 1, 2, 4                 # ripple orders to correct (up to 8 of 1..16)
+# --- how the correction fades with speed (defaults in electrical units)
+# speed_min: 0.9                    # mm/s: no correction below
+# speed_full: 4.3                   # mm/s: full correction from
+# blend_band: 4.3                   # mm/s: direction blend around standstill
+# fade_start: 0  fade_end: 0        # both 0: fade out above the calibrated speeds
+# --- step data
+compression_error: 0.000004        # s, step compression tolerance (see above)
+link_guard: True                   # coarsen the compression when a link cannot keep up
+# link_budget: auto                 # bytes/s each UART link carries (auto: from baud)
+# --- behaviour
+auto_enable: True                  # switch on from the profile at every start
+# results_dir: ~/printer_data/config/phase_correction
+# profile: <results_dir>/profile.json
+debug: False                       # PHASE_CORRECTION_SET / TABLE / REF
+# --- calibration and verification (command parameters override)
+# calibration_speeds: 18, 26.1, 36, ...   # motor mm/s; default: fixed electrical frequencies
+# verify_speeds: ...
+calibration_max_speed: 450         # toolhead mm/s (a motor turns at 0.71 x)
+calibration_accel: 4000            # motor mm/s^2 of the measured strokes
+calibration_travel_speed: 150      # mm/s between the strokes
+calibration_margin: 10             # mm kept from the axis limits
+# calibration_center: 110, 110     # default: first [resonance_tester] probe point
+# calibration_z_height: 10         # default: the same point's Z
+calibration_model: table           # table | static
+# accel_chip: adxl345              # default: [resonance_tester] accel_chip
+```
 
-The calibration remembers the driver settings it was measured with. If one changes, the
-correction switches off for that motor and the console says which setting changed. Set it
-back and the correction comes on again by itself. If you keep the new setting, recalibrate.
+## What the K1 edition left out
 
-### Is this Prusa's phase stepping?
+The full plugin also has a web panel, a report relay, a patched Mainsail
+build, a KlipperScreen menu, PNG graphs, `TRIM`, `LIVE`, `REFIT`, `MERGE`,
+`SPLIT`, `JOINT`, `WARM`, `CALIBRATE_LUT`, comparisons with Shake&Tune and
+Wobblescope, motor groups (AWD), IDEX and per-motor harmonic lists. A K1
+has one motor per axis, a UART link and no Moonraker by default, so none of
+that applies; the measurement and the correction are the same code,
+the reports are JSON only (upstream's fields minus those of the removed
+features). Profiles use the upstream format.
 
-<details>
-<summary>No: the idea comes from it, the method is different</summary>
+## Testing
 
-| | Phase stepping (Prusa, RRF `M970`) | This plugin |
-|---|---|---|
-| How | firmware sets the coil currents directly (TMC XDIRECT over SPI) | the driver keeps its own sine table; the plugin moves *when* each STEP pulse lands |
-| Angle resolution | continuous | microsteps, smoothed by the motor's inductance and inertia |
-| Host→MCU step data | unchanged | about 10× more for the corrected motors |
-| Firmware | dedicated firmware | stock Kalico or Klipper |
+`tests/k1.sh` runs everything in the Docker image of the K1 series Klipper
+(Python 3.8 as on the printer; `tests/k1.sh` builds it from
+`tests/docker/klipper/Dockerfile`, which fetches
+[Creality's K1 series Klipper](https://github.com/CrealityOfficial/K1_Series_Klipper)
+itself -- the first build needs the network):
 
-Direct mode does it more cleanly and at a finer resolution; step timing does it without a
-firmware fork and without a fast driver bus. [Full comparison](docs/how_it_works.md#compared-with-phase-stepping)
+```bash
+tests/k1.sh                 # all stages, about two minutes
+tests/k1.sh platform        # one or more stages
+```
 
-</details>
+| Stage | What it checks |
+|---|---|
+| `lint` | Python 3.8 compatibility (vermin), pyflakes, the syntax of `install.sh` in dash, bash and BusyBox sh |
+| `unit` | the unit tests: profile limits, models, tables, link guard, the C helper against stub headers, ... |
+| `install` | `install.sh` on a fake K1, with BusyBox's `sh` and tools as on the printer: the section goes before `SAVE_CONFIG`, `-u` gives `printer.cfg` back byte for byte, nothing changes while a print runs, a start that fails with the plugin is rolled back, the paths of `--host` |
+| `platform` | Klipper in batch mode with the stock K1 config and an input shaper: **correction off is bit-identical to stock** (moves, `SET_KINEMATIC_POSITION`, `SET_INPUT_SHAPER`, DISABLE/ENABLE); the correction shifts the step times with the same net travel and step count; K1 homing and `FORCE_MOVE` stay in order |
+| `smoke` | every `config/K1*/printer.cfg` (K1, K1 Max, K1C, K1 SE, two board revisions) loads with the plugin |
+| `budget` | the step data the correction needs on the UART link (the table above) |
+| `calib` | **a calibration and a verification end to end**: a fake ADXL345 computes its samples from the steps the steppers really made plus a known motor error (per motor, direction and speed); the calibration has to find it through Klipper's motion pipeline and the verification has to show it gone |
+| `detail` | the steps around the first difference, on vs off (`PLATFORM=skp`) |
 
-### Where are my results?
+The `calib` stage on the K1 config: 94 of 94 (X) and 92 of 94 (Y) points
+corrected; the profile's tables have the size of the error; the
+verification reports **−92 % / −91 % motor vibration** (2.4 → 0.2 µm)
+and −49 % / −59 % of all vibration from 20 Hz. This exercises the K1
+step generator with the probes and the finished tables, but not the
+things that make a real calibration fail: the real accelerometer's noise,
+axes and sample rate, frame resonances, the chopper.
 
-In `printer_data/config/phase_correction/` (reports, the profile `profile.json`, images,
-raw data); the web panel's *Past tests* lists them with downloads. They stay on the
-printer; only a report you send yourself leaves it.
+The unit tests also run on a printer itself, with its own Python, numpy
+and C helper: all 268 pass on the K1 Max tested (Python 3.8.2, numpy
+1.16.4, a 32-bit process).  How to do that is in
+[tests/README.md](tests/README.md).
 
-### How do I turn it off?
+Only `lint`, `unit` and the shell syntax run in CI; the other stages need
+the K1 image. See [tests/README.md](tests/README.md).
 
-`PHASE_CORRECTION_DISABLE` (until the next restart), `auto_enable: False` in
-`[phase_correction]` (stays off), or remove the section (stock printer). Uninstall:
-[installation](docs/installation.md#uninstall).
+## Safety properties
 
-### Something does not work
-
-[Troubleshooting](docs/troubleshooting.md) covers the console messages, missing PNG graphs
-and updates; [reporting a problem](docs/troubleshooting.md#reporting-a-problem) says what
-to send.
-
-## Documentation
-
-* **Use:** [Installation and updates](docs/installation.md) ·
-  [Supported hardware](docs/hardware.md) ·
-  [Calibration and verification](docs/calibration.md) ·
-  [Web panel](docs/web_panel.md) ·
-  [KlipperScreen](docs/klipperscreen.md) ·
-  [Troubleshooting](docs/troubleshooting.md)
-* **Reference:** [Configuration](docs/configuration.md) ·
-  [Status reference](docs/status.md) ·
-  [Results](docs/results.md) ·
-  [How it works](docs/how_it_works.md) ·
-  [Offline tools](docs/tools.md)
-* **Development:** [Upstream hooks](docs/upstream_hooks.md) ·
-  [Releases and update channels](docs/releasing.md) ·
-  [Tests](tests/README.md) ·
-  [Changelog](CHANGELOG.md)
+* With the correction off, or without a calibration, the step stream is
+  bit-identical to stock (checked by the `platform` stage).
+* At standstill the shift is exactly zero; it fades in from about 0.9 mm/s
+  motor speed, so `SET_KINEMATIC_POSITION` and switching on or off never
+  make the motor jump.
+* Homing moves are never corrected. `FORCE_MOVE` (the K1 start-up macros)
+  uses its own kinematics object and is not corrected either.
+* A profile that does not match the driver setup (current, chopper mode,
+  microsteps) is not used: the printer runs stock and the console says why.
+* The wrapper's view of the firmware's data structures is checked before
+  anything is written; a mismatch switches the correction off.
+* Switching, loading and measuring is refused during a print unless the
+  command says `ALLOW_PRINT=1`.
+* Above the link budget the compression is coarsened instead of overflowing
+  the link.
 
 ## License
 
-GNU GPLv3, like Klipper/Kalico; see [LICENSE](LICENSE). Parts of the correction model and
-calibration follow Prusa's Buddy firmware (GPLv3). The experimental 3-axis read-out and joint
-calibration (`AXES=3d`, `JOINT=1`) follow the approach of MRX8024's
-[stepper ripple compensation](https://github.com/MRX8024/klipper/blob/work-stepper-ripple-comp-20261015/docs/Stepper_Ripple_Compensation.md)
-for Klipper (GPLv3).
+GNU GPLv3, like Klipper; see [LICENSE](LICENSE). The correction model and
+the calibration follow Prusa's Buddy firmware (GPLv3). This edition is a
+port of tetsu97's klipper-phase-correction (GPLv3).

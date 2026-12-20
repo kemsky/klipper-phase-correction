@@ -22,7 +22,8 @@ stepper, profiles = load("stepper", "profiles")
 DIST = 40.0 / 200 / 256
 
 
-@unittest.skipIf(tps is None or tps.CC is None, "no C compiler")
+@unittest.skipIf(tps is None or not (tps.CC or tps.PREBUILT),
+                 "no C compiler")
 class Pending(unittest.TestCase):
     """phase_sk_pending(): the shift where step generation stands."""
 
@@ -95,7 +96,13 @@ class Pending(unittest.TestCase):
 
 class Fake:
     """A CorrectedStepper over fakes: the C side keeps the gain it got, the
-    shift is gain * PEAK while the motor moves."""
+    shift is gain * PEAK while the motor moves.  The K1 series Klipper: the
+    wrapper is the stepper's own kinematics (stepper._stepper_kinematics,
+    set by set_stepper_kinematics); every kinematics sits on the
+    toolhead's trap queue.  is_active stays True throughout: a lost angle
+    reference (f.ref = None) has to take the correction off through
+    wanted(), as it did before (reconcile: "wanted (enabled, reference
+    known, on the toolhead's trap queue)")."""
     PEAK = 0.14             # rad
 
     def __init__(self):
@@ -112,6 +119,10 @@ class Fake:
         def set_table(w, d, slot, n, v, m, p):
             self.c_gain = m[0] * k / self.PEAK
             return 0
+
+        def set_sk(sk):
+            # MCU_stepper.set_stepper_kinematics()
+            self.sk = kin._stepper_kinematics = sk
         st.plib = types.SimpleNamespace(
             phase_sk_set_harmonics=lambda *a: 0, phase_sk_set_table=set_table,
             phase_sk_presync=lambda w: 0, phase_sk_detach=lambda w: None,
@@ -120,25 +131,30 @@ class Fake:
                 self, "angle", a),
             phase_sk_set_mute=lambda w, m: setattr(self, "mute", m),
             phase_sk_pending=self.pending)
+        kin = st.stepper = types.SimpleNamespace(
+            _stepqueue="sc", _stepper_kinematics="inner",
+            get_step_dist=lambda: DIST, get_trapq=lambda: "tq",
+            mcu_to_commanded_position=lambda m: 0.0,
+            set_stepper_kinematics=set_sk)
+        # phase_sk_peek(): (trap queue, step queue, step distance,
+        # commanded position, pre, post) - every kinematics is on the
+        # toolhead's trap queue
+        st.peek = lambda sk: ("tq", "sc", DIST, 0.0, 0.0, 0.0)
         st.flib = types.SimpleNamespace(
-            syncemitter_get_stepper_kinematics=lambda se: self.sk,
-            syncemitter_set_stepper_kinematics=lambda se, x: setattr(
-                self, "sk", x),
-            itersolve_get_trapq=lambda sk: "tq")
+            itersolve_get_commanded_pos=lambda sk: 0.0)
         st.ffi = types.SimpleNamespace(NULL=None,
                                        new=lambda t, v: list(v))
         st.pc = types.SimpleNamespace(
-            harmonics=[1], is_active=lambda n: True, group_of=lambda n: [n],
+            harmonics=[1], is_active=lambda n: True,
             steppers={"s": st}, homing_muted=lambda: False,
-            link_error=lambda s: 0.0, trim_gain=lambda n: 1.0,
+            link_error=lambda s: 0.0,
             store=types.SimpleNamespace(tables={"s": t}),
-            toolhead=types.SimpleNamespace(get_trapq=lambda: "tq"))
-        st.name, st.se, st.wrapper = "s", "se", "wrapper"
-        st.stepper = types.SimpleNamespace(
-            get_step_dist=lambda: DIST, get_stepper_kinematics=lambda: "inner",
-            mcu_to_commanded_position=lambda m: 0.0)
+            toolhead=types.SimpleNamespace(get_trapq=lambda: "tq"),
+            # _unstack(): no input_shaper object here
+            printer=types.SimpleNamespace(lookup_object=lambda n, d=None: d))
+        st.name, st.wrapper = "s", "wrapper"
         st.attached = st.fading = st.tables_dirty = False
-        st.inner_ref = st.pushed = st.pushed_k = None
+        st.inner_ref = st.inner_last = st.pushed = st.pushed_k = None
         st.pushed_gain = st.pushed_mute = st.pushed_ref = None
         st.settling = False
         st.phases = lambda: 1024

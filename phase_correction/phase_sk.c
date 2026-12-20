@@ -1,6 +1,8 @@
-// Step-timing phase correction for Kalico/Klipper as a stepper_kinematics
-// wrapper.  The wrapper is installed only in the C syncemitter; the inner
-// stepper_kinematics (kinematics or input shaper) stays the one Python sees.
+// Step-timing phase correction for the Creality K1 series Klipper as a
+// stepper_kinematics wrapper.  The wrapper becomes the stepper's own
+// kinematics object (MCU_stepper.set_stepper_kinematics) and forwards to
+// the inner one (kinematics or input shaper); phase_correction/stepper.py
+// keeps it in step before every step generation.
 //
 // position(t) = inner(t) + gain(|v|) * sum_h mag_h,dir(|v|)
 //                                     * sin(h*angle + pha_h,dir(|v|))
@@ -16,6 +18,7 @@
 #include <stdlib.h>  // calloc, free
 #include "compiler.h" // __visible
 #include "itersolve.h" // struct stepper_kinematics
+#include "stepcompress.h" // struct stepcompress
 #include "trapq.h"   // struct move
 
 #define PS_MAXH 8            // harmonic slots  (Python: stepper.MAXH)
@@ -278,9 +281,19 @@ phase_sk_lookback(void)
     return PS_VELOCITY_DT;
 }
 
-// Mirror the inner fields that Python may have changed since the last
-// step generation (set_position, set_trapq, input shaper windows).
+// Mirror the state between the wrapper and the inner kinematics.
 // Returns 1 if the step generation scan windows changed.
+//
+// In the K1 series Klipper the wrapper IS the stepper's kinematics object:
+// klippy writes the step queue, the step distance, the trap queue and the
+// commanded position onto it (set_stepper_kinematics, set_trapq,
+// set_position, set_rotation_distance), and the step solver keeps the
+// commanded position on it.  So those flow from the wrapper to the inner
+// one, which would otherwise fall behind: a stale inner commanded position
+// makes the next set_stepper_kinematics() offset the whole difference
+// ("Invalid sequence").  The other way round, from the inner one: the
+// active axes and the generation windows (an input shaper changes them at
+// run time).
 int __visible
 phase_sk_presync(struct stepper_kinematics *sk)
 {
@@ -293,37 +306,45 @@ phase_sk_presync(struct stepper_kinematics *sk)
     double post_active = in->gen_steps_post_active + PS_VELOCITY_DT;
     int changed = (sk->gen_steps_pre_active != in->gen_steps_pre_active
                    || sk->gen_steps_post_active != post_active);
-    sk->step_dist = in->step_dist;
-    sk->commanded_pos = in->commanded_pos;
-#ifdef PS_SK_HAS_SC
-    sk->sc = in->sc;                 // Kalico only
-#endif
-    sk->tq = in->tq;
     sk->active_flags = in->active_flags;
     sk->gen_steps_pre_active = in->gen_steps_pre_active;
     sk->gen_steps_post_active = post_active;
+    in->sc = sk->sc;
+    in->step_dist = sk->step_dist;
+    in->commanded_pos = sk->commanded_pos;
+    in->tq = sk->tq;
     // The wrapper owns step generation progress; keep the inner in step so
-    // that Python (itersolve_check_active) and a later detach see it.
+    // that a later detach sees it.
     in->last_flush_time = sk->last_flush_time;
     in->last_move_time = sk->last_move_time;
     return changed;
 }
 
 // Read-only view of a firmware stepper_kinematics through this build's
-// struct layout: Python compares it with the firmware's own accessors
-// before attach / presync write anything (ABI drift guard, audit #27)
+// struct layout.  Python compares it with what it knows independently
+// (the stepper's step queue and trap queue, its step distance, the
+// commanded position from the firmware's own accessor) before attach /
+// presync write anything (ABI drift guard).
 void __visible
 phase_sk_peek(struct stepper_kinematics *in, struct trapq **tq
+              , struct stepcompress **sc, double *step_dist
               , double *commanded_pos, double *pre_active
               , double *post_active)
 {
     *tq = in->tq;
+    *sc = in->sc;
+    *step_dist = in->step_dist;
     *commanded_pos = in->commanded_pos;
     *pre_active = in->gen_steps_pre_active;
     *post_active = in->gen_steps_post_active;
 }
 
-// Start wrapping 'inner' (load its full generation state)
+// Start wrapping 'inner': take over its full generation state.  The
+// wrapper then is what klippy sees: the caller installs it as the
+// stepper's kinematics right after (set_stepper_kinematics), which sets
+// the step queue, step distance and trap queue again and derives the MCU
+// position offset from the commanded position - so that one must be the
+// inner's already.
 void __visible
 phase_sk_attach(struct stepper_kinematics *sk
                 , struct stepper_kinematics *inner)
@@ -332,6 +353,26 @@ phase_sk_attach(struct stepper_kinematics *sk
     ps->inner = inner;
     sk->last_flush_time = inner->last_flush_time;
     sk->last_move_time = inner->last_move_time;
+    sk->commanded_pos = inner->commanded_pos;
+    sk->sc = inner->sc;
+    sk->step_dist = inner->step_dist;
+    sk->tq = inner->tq;
+    phase_sk_presync(sk);
+}
+
+// Take another inner while the wrapper's own generation state is the
+// current one.  klippy put a freshly allocated kinematics on the stepper
+// (an input shaper update installs a new one over this stepper's): that
+// still has the state of a new object, a commanded position of 0 and no
+// generation time, from where the step solver would emit the whole travel
+// at once ("Invalid sequence").  The wrapper was the stepper's kinematics
+// until then and knows where it is; presync() hands that to the new inner.
+void __visible
+phase_sk_adopt(struct stepper_kinematics *sk
+               , struct stepper_kinematics *inner)
+{
+    struct phase_sk *ps = container_of(sk, struct phase_sk, sk);
+    ps->inner = inner;
     phase_sk_presync(sk);
 }
 

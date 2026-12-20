@@ -29,7 +29,7 @@ class Fields:
         return self.values[f]
 
 
-def fake(module, values, period=0.8, settings=None, autotune=False):
+def fake(module, values, period=0.8, settings=None):
     tmc_cls = type("TMC", (), {"__module__": "klippy.extras." + module})
     tmc = tmc_cls()
     tmc.fields = Fields(values)
@@ -38,9 +38,7 @@ def fake(module, values, period=0.8, settings=None, autotune=False):
         get_status=lambda t: {"settings": settings or {}})
     pc = types.SimpleNamespace(
         printer=types.SimpleNamespace(
-            lookup_object=lambda n, d=None: cf if n == "configfile" else (
-                object() if autotune and n.startswith("autotune_tmc")
-                else d)),
+            lookup_object=lambda n, d=None: cf if n == "configfile" else d),
         reactor=types.SimpleNamespace(monotonic=lambda: 0.0))
     st = types.SimpleNamespace(tmc=tmc, period=lambda: period,
                                name="stepper_x", pc=pc)
@@ -67,14 +65,9 @@ class DriverNotes(unittest.TestCase):
         self.assertEqual(notes(st), [])
         self.assertEqual(len(infos(st)), 1)
         self.assertIn("TBL>=2", infos(st)[0])
-        self.assertIn("tbl: 2 in the motor's [autotune_tmc]", infos(st)[0])
-        self.assertIn("driver_TBL: 2", infos(st)[0])
-        self.assertIn("#info-chopper-off-time-1-with-a-short-blank-time",
-                      infos(st)[0])
-        # the same text on every motor, with or without autotune: one line
-        self.assertEqual(infos(st), infos(fake("tmc2209", {"toff": 1,
-                                                           "tbl": 1},
-                                               autotune=True)))
+        # the K1 edition: the [tmc] section only (no autotune), no doc link
+        self.assertIn("driver_TBL: 2 in the [tmc] section", infos(st)[0])
+        self.assertNotIn("#", infos(st)[0])
         self.assertEqual(infos(fake("tmc2209", {"toff": 1, "tbl": 2})), [])
         self.assertEqual(infos(fake("tmc2209", {"toff": 3, "tbl": 1})), [])
         self.assertEqual(infos(fake("tmc5160", {"toff": 1, "tbl": 0}))[0][:14],
@@ -115,7 +108,8 @@ class DriverNotes(unittest.TestCase):
                                      "en_spreadcycle": 0}))
         self.assertEqual(len(out), 1)
         self.assertIn("below 80 mm/s", out[0])
-        self.assertIn("#advice-stealthchop-below-a-speed", out[0])
+        # no documentation link in the K1 edition's texts
+        self.assertNotIn("#", out[0])
         out = notes(fake("tmc5160", {"tpwmthrs": thr80, "en_pwm_mode": 1}))
         self.assertIn("below 80 mm/s", out[0])
         # spreadCycle; standstill only (0xfffff); everywhere (0)
@@ -124,7 +118,7 @@ class DriverNotes(unittest.TestCase):
                   {"tpwmthrs": 0, "en_spreadcycle": 0},
                   {"tpwmthrs": thr80, "en_pwm_mode": 0}):
             self.assertEqual(notes(fake("tmc2209", v)), [], v)
-        # a config value the driver does not carry (autotune) is ignored
+        # a config value the driver does not carry is ignored
         sec = {"tmc2209 stepper_x": {"stealthchop_threshold": 80.0}}
         self.assertEqual(notes(fake("tmc2209", {"tpwmthrs": 0xfffff,
                                                 "en_spreadcycle": 1},

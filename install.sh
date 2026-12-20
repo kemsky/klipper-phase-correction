@@ -1,577 +1,851 @@
-#!/bin/bash
-# Install the phase_correction plugin into Kalico or Klipper (one symlink;
-# no tracked Klipper file is changed) and register it with Moonraker's
-# update manager, so updates show up in Mainsail/Fluidd.
-#   ./install.sh                  install / update, with the web panel
-#                                 (web/install-panel.sh: nginx location and
-#                                 Mainsail sidebar item; skipped with a
-#                                 note when nginx or its site is missing)
-#   ./install.sh --no-panel       without the web panel
-#   ./install.sh --no-moonraker   do not touch moonraker.conf
-#   ./install.sh -u               remove the link, the update entry and the
-#                                 web panel (-u --no-panel keeps the panel)
-#   ./install.sh --check          why Moonraker does not offer updates
-#   ./install.sh --version v0.9.0 install that release and pin Moonraker's
-#                                 updates to it (pinned_commit)
-#   ./install.sh --version main   back to the newest commit, no pin
-#   ./install.sh --force          also while a print or measurement runs
-#   ./install.sh --channel beta   update channel of the Moonraker entry:
-#                                 stable (default: tagged releases only),
-#                                 beta (also -beta.N pre-releases) or dev
-#                                 (every commit on main); also changes the
-#                                 channel of an entry install.sh added before.
-#                                 A new installation starts on the newest
-#                                 release of its channel (dev: stays on main)
-#   ./install.sh --matplotlib     also install matplotlib into Klipper's
-#                                 Python (optional: the PNG graphs of the
-#                                 reports; asked when run in a terminal;
-#                                 --no-matplotlib: do not ask)
-# Klipper is not restarted: add (or remove) the [phase_correction] section in
-# printer.cfg first, then restart Klipper once. Moonraker is restarted (over
-# its API) only when moonraker.conf was changed.
-#   KLIPPER_PATH=/path/to/klipper   non-default Klipper/Kalico checkout
-#   MOONRAKER_CONF=/path/moonraker.conf  if it is not in the config directory
-#   MOONRAKER=http://host:port      another Moonraker (default localhost:7125)
-#   NO_RESTART=1                    do not restart Moonraker after a change
-set -eu
-KLIPPER_PATH=${KLIPPER_PATH:-"${HOME}/klipper"}
-MOONRAKER=${MOONRAKER:-"http://localhost:7125"}
-# PC_SRC: the checkout, when this script runs from elsewhere (see --version)
-SRC_PATH=${PC_SRC:-$(cd "$(dirname "$0")" && pwd)}
-PKG=phase_correction
-LINK_TARGET="${SRC_PATH}/${PKG}"
-SECTION="[update_manager phase_correction]"
-BEGIN="# >>> phase_correction update entry (added by install.sh) >>>"
-END="# <<< phase_correction update entry <<<"
+#!/bin/sh
+# Install or remove the phase correction plugin (K1 edition) on a Creality K1
+# series printer: one symlink and one section in printer.cfg.  No file of
+# Klipper's is changed, nothing is flashed.
+#
+#   ./install.sh                          on the printer: link, printer.cfg,
+#                                         restart Klipper, check the start
+#   ./install.sh --host root@192.168.1.100
+#                                         from a computer: build the C helper
+#                                         for the K1's CPU (Docker), push the
+#                                         plugin over SSH, then the same
+#   ./install.sh --check   [--host ...]   only report what is missing
+#   ./install.sh -u        [--host ...]   remove the link and the section
+#   ./install.sh -u --purge [--host ...]  also remove the pushed plugin
+#
+#   --no-restart    leave the running Klipper alone (says what is left to do)
+#   --force         restart although a print runs, or although the printer's
+#                   start script would replace printer.cfg (see below)
+#   -h              this text
+#
+#   KLIPPER_PATH=   /usr/share/klipper
+#   PY=             /usr/share/klippy-env/bin/python   (Klipper's Python)
+#   CONFIG=         /usr/data/printer_data/config/printer.cfg
+#   SERVICE=        /etc/init.d/S55klipper_service
+#   CROSS=          a mipsel cross gcc prefix for --host without Docker, e.g.
+#                   mipsel-linux-gnu- (o32, NaN-2008, -mfp64)
+#   POLL=           seconds between two checks while Klipper starts (2)
+#
+# A stock K1 has no C compiler, so the plugin cannot build its small C helper
+# (phase_sk.c) there as it would elsewhere.  --host builds it on the
+# computer for the CPU of the K1 (Ingenic XBurst II) and pushes it with the
+# plugin.  numpy, which only PHASE_CORRECTION_CALIBRATE and _VERIFY need, is
+# not needed for the install.
+#
+# The restart is "$SERVICE restart", the printer's own way (there is no
+# systemctl).  Nothing is restarted while a print runs.  Checked before
+# every restart, because that start script does the same at every boot: it
+# replaces printer.cfg by the vendor's when the two differ in their
+# "Version" header.
 
-UNINSTALL=0; MOONRAKER_REG=1; PANEL=1; CHECK=0; VERSION=""; FORCE=0; MPL=""; CHANNEL=""
+set -u
+
+SRC_PATH=$(cd "$(dirname "$0")" && pwd)
+PKG=phase_correction
+PKGDIR=${SRC_PATH}/${PKG}
+KLIPPER_PATH=${KLIPPER_PATH:-/usr/share/klipper}
+PY=${PY:-}
+CONFIG=${CONFIG:-/usr/data/printer_data/config/printer.cfg}
+SERVICE=${SERVICE:-/etc/init.d/S55klipper_service}
+LOG=${LOG:-/usr/data/printer_data/logs/klippy.log}
+PIDFILE=${PIDFILE:-/var/run/klippy.pid}
+STAMP=${PKGDIR}/.started     # content_id() of the files Klipper started with
+# From a computer, a check and an uninstall run a temporary copy of this
+# script on the printer (nothing is pushed for them); PC_REMOTE=1 is set
+# there by the computer
+REMOTE_DIR=${REMOTE_DIR:-/usr/data/k1-phase-correction}   # where --host pushes to
+IMAGE=phase-sk-mipsel-builder
+HEADERS="itersolve.h trapq.h stepcompress.h list.h compiler.h"
+# The CPU of the K1: Ingenic XBurst II, MIPS32r2, little endian, o32 ABI,
+# NaN-2008, 64-bit floating-point registers (the ELF flags of Klipper's own
+# c_helper.so there).  -nostdlib: the helper takes sin, floor, fmax, calloc
+# and free from the libc of the printer when it is loaded.
+# -ffp-contract=off: no fused multiply-add; core.py, building on a printer
+# with gcc, passes the same flag.
+XFLAGS="-Wall -O2 -shared -fPIC -ffp-contract=off -nostdlib -march=mips32r2 -mabi=32 -EL -mnan=2008 -mfp64"
+SECTION="[phase_correction]"
+BEGIN="# >>> phase_correction: added by its install.sh, removed by install.sh -u >>>"
+END="# <<< phase_correction <<<"
+SAVE="#*# <---------------------- SAVE_CONFIG ---------------------->"
+
+usage() {
+    sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+HOST=; UNINSTALL=0; CHECK=0; RESTART=1; FORCE=0; PURGE=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        -u) UNINSTALL=1 ;;
-        --check) CHECK=1 ;;
-        --no-moonraker) MOONRAKER_REG=0 ;;
-        --panel) PANEL=1 ;;             # the default; kept for old docs
-        --no-panel) PANEL=0 ;;
+        -u|--uninstall) UNINSTALL=1 ;;
+        -c|--check) CHECK=1 ;;
+        --no-restart) RESTART=0 ;;
         --force) FORCE=1 ;;
-        --channel)
-            [ $# -ge 2 ] || { echo "[ERROR] --channel needs stable, beta or dev"; exit 1; }
-            CHANNEL=$2; shift ;;
-        --channel=*) CHANNEL=${1#--channel=} ;;
-        --matplotlib) MPL=1 ;;
-        --no-matplotlib) MPL=0 ;;
-        --version)
-            [ $# -ge 2 ] || { echo "[ERROR] --version needs a tag (v0.9.0) or main"; exit 1; }
-            VERSION=$2; shift ;;
-        --version=*) VERSION=${1#--version=} ;;
-        *) echo "[ERROR] unknown option $1 (see the header of $0)"; exit 1 ;;
+        --purge) PURGE=1 ;;
+        --host)
+            [ $# -ge 2 ] || { echo "[ERROR] --host needs a target: --host root@192.168.1.100"; exit 2; }
+            HOST=$2; shift ;;
+        --host=*) HOST=${1#--host=} ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "[ERROR] unknown option $1 (-h for help)"; exit 2 ;;
     esac
     shift
 done
 
-# matplotlib draws the reports' PNG graphs (optional: the web panel shows
-# every result without it; the PNG is for sharing)
-matplotlib_check() {
-    local pip
-    pip="$(dirname "${PY}")/pip"
-    "${PY}" -c 'import matplotlib.pyplot' 2>/dev/null && return 0
-    if [ -z "${MPL}" ] && [ -t 0 ] && [ -t 1 ]; then
-        echo "[NOTE] matplotlib is not installed in ${PY}: the reports get no" \
-             "PNG graphs (optional; the web panel shows every result without it)."
-        printf "Install matplotlib now (%s install matplotlib; on a 32-bit Raspberry Pi OS this can take long)? [y/N] " "${pip}"
-        read -r answer || answer=""
-        case "${answer}" in [yY]*) MPL=1 ;; *) MPL=0 ;; esac
-    fi
-    if [ "${MPL}" = 1 ]; then
-        echo "[INSTALL] matplotlib into ${PY}"
-        if "${pip}" install matplotlib && "${PY}" -c 'import matplotlib.pyplot'; then
-            echo "[INSTALL] matplotlib ok: the web panel's Draw PNG (or" \
-                 "PHASE_CORRECTION_PLOT) draws the PNG of existing reports"
-        else
-            echo "[WARN] matplotlib could not be installed; the PNG graphs" \
-                 "stay off (optional, everything else works)"
-        fi
-    else
-        echo "[NOTE] no matplotlib in ${PY}: no PNG graphs of the reports" \
-             "(optional). Later: ${pip} install matplotlib or" \
-             "./install.sh --matplotlib"
-    fi
-}
-
-case "${CHANNEL}" in
-    ""|stable|beta|dev) ;;
-    *) echo "[ERROR] --channel: stable, beta or dev (not ${CHANNEL})"; exit 1 ;;
-esac
-
-if [ "$(id -u)" -eq 0 ]; then
-    echo "[ERROR] do not run as root"; exit 1
+missing=0
+BACKUP=
+LOGFROM=1
+UNCHANGED=0                 # the running Klipper already has these very files
+TRANSIENT=0
+if [ "${PC_REMOTE:-0}" = 1 ] && { [ "$CHECK" = 1 ] || [ "$UNINSTALL" = 1 ]; }; then
+    TRANSIENT=1
 fi
-if [ ! -f "${KLIPPER_PATH}/klippy/klippy.py" ]; then
-    echo "[ERROR] no Klipper/Kalico checkout at ${KLIPPER_PATH}" \
-         "(set KLIPPER_PATH)"; exit 1
-fi
-if [ -d "${KLIPPER_PATH}/klippy/plugins" ]; then
-    DEST="${KLIPPER_PATH}/klippy/plugins"      # Kalico
-else
-    DEST="${KLIPPER_PATH}/klippy/extras"       # Klipper
-fi
-LINK="${DEST}/${PKG}"
 
-# Is $1 our own link (a symlink resolving to this checkout)?
-ours() {
-    [ -L "$1" ] && [ "$(readlink -f "$1")" = "$(readlink -f "${LINK_TARGET}")" ]
-}
-# Refuse to touch anything at $1 that we did not create.
-check_foreign() {
-    if [ -e "$1" ] || [ -L "$1" ]; then
-        if ! ours "$1"; then
-            echo "[ERROR] $1 exists and is not a link to ${LINK_TARGET};" \
-                 "remove it by hand if it is an old copy"; exit 1
-        fi
-    fi
+say() {   # LEVEL text...: one console line; ERROR makes the exit status 1
+    _level=$1; shift
+    echo "[${_level}] $*"
+    [ "$_level" = ERROR ] && missing=1
+    return 0
 }
 
-api() {   # api GET|POST /path -> body on stdout, nothing if Moonraker is down
-    curl -s --max-time 5 -X "$1" "${MOONRAKER}$2" 2>/dev/null || true
-}
-# moonraker.conf: explicit, else in Moonraker's "config" root, else the default
-moonraker_conf() {
-    if [ -n "${MOONRAKER_CONF:-}" ]; then echo "${MOONRAKER_CONF}"; return; fi
-    local root
-    root=$(api GET /server/files/roots | python3 -c '
-import sys, json
-for r in json.load(sys.stdin)["result"]:
-    if r["name"] == "config": print(r["path"])' 2>/dev/null || true)
-    echo "${root:-${HOME}/printer_data/config}/moonraker.conf"
-}
-restart_moonraker() {
-    if [ -n "${NO_RESTART:-}" ]; then
-        echo "[MOONRAKER] NO_RESTART set: restart Moonraker yourself"; return
-    fi
-    if [ -n "$(api POST /server/restart)" ]; then
-        echo "[MOONRAKER] restarted; the plugin appears in the update list"
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | cut -d' ' -f1
     else
-        echo "[WARN] could not restart Moonraker over ${MOONRAKER}; restart it" \
-             "yourself (sudo systemctl restart moonraker)"
-    fi
-}
-backup() { cp -p "$1" "$1.bak-phase-correction-$(date +%Y%m%d-%H%M%S)"; }
-
-# Refuse while a print or a phase correction measurement runs: Moonraker
-# would restart Klipper after the update, and a changed plugin under a
-# running Klipper is only picked up at that restart anyway.
-check_idle() {
-    local q state busy
-    q=$(api GET "/printer/objects/query?print_stats=state&phase_correction=progress")
-    if [ -z "${q}" ]; then
-        # Klipper may still be printing from its SD card without Moonraker
-        echo "[ERROR] Moonraker not reachable at ${MOONRAKER}: cannot check" \
-             "that the printer is idle. Start Moonraker (or set MOONRAKER=)," \
-             "or run with --force if you know it is idle"; exit 1
-    fi
-    state=$(echo "${q}" | python3 -c '
-import sys, json
-s = json.load(sys.stdin).get("result", {}).get("status", {})
-busy = (s.get("phase_correction") or {}).get("progress")
-print(s.get("print_stats", {}).get("state", "?"), "measuring" if busy else "-")' \
-        2>/dev/null || echo "? -")
-    busy=${state#* }; state=${state%% *}
-    if [ "${state}" = printing ] || [ "${state}" = paused ] || [ "${state}" = "?" ] \
-            || [ "${busy}" = measuring ]; then
-        if [ "${FORCE}" = 1 ]; then
-            echo "[WARN] printer is ${state}${busy:+ / ${busy}}; --force given"
-        else
-            echo "[ERROR] the printer is busy (print: ${state}," \
-                 "phase correction: ${busy}); run again when it is idle" \
-                 "(or --force)"; exit 1
-        fi
+        shasum -a 256 | cut -d' ' -f1
     fi
 }
 
-# --version: put the checkout on that tag (or back on the newest commit of
-# its branch); the branch stays checked out, Moonraker refuses detached heads
-checkout_version() {
-    local branch sha remote
-    branch=$(git -C "${SRC_PATH}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    if [ -z "${branch}" ] || [ "${branch}" = HEAD ]; then
-        echo "[ERROR] ${SRC_PATH} is not a git checkout on a branch"; exit 1
+fingerprint() {   # the first 16 digits of core.py's name of the C helper
+    for h in ${HEADERS}; do
+        [ -r "${1}/${h}" ] || return 1
+    done
+    cat "${PKGDIR}/phase_sk.c" $(for h in ${HEADERS}; do echo "${1}/${h}"; done) \
+        | sha256 | cut -c1-16
+}
+
+build_helper() {   # $1 = the .so to make, $2 = the chelper headers of the printer
+    if [ -n "${CROSS:-}" ]; then
+        echo "[BUILD] ${CROSS}gcc"
+        "${CROSS}gcc" ${XFLAGS} -I "$2" -o "$1" "${PKGDIR}/phase_sk.c"
+        return $?
     fi
-    if [ -n "$(git -C "${SRC_PATH}" status --porcelain --untracked-files=no)" ]; then
-        echo "[ERROR] ${SRC_PATH} has local changes; commit or discard" \
-             "them first (git -C ${SRC_PATH} status)"; exit 1
+    if ! command -v docker >/dev/null 2>&1; then
+        say ERROR "no Docker and no CROSS=: the C helper cannot be built on this"
+        echo "        computer (Docker, or a mipsel cross gcc: CROSS=mipsel-linux-gnu-)"
+        return 1
     fi
-    remote=$(git -C "${SRC_PATH}" config "branch.${branch}.remote" || echo origin)
-    git -C "${SRC_PATH}" fetch --quiet --tags "${remote}" || \
-        echo "[WARN] git fetch ${remote} failed; using the tags and commits" \
-             "already in ${SRC_PATH}"
-    if [ "${VERSION}" = "${branch}" ] || [ "${VERSION}" = main ]; then
-        sha=$(git -C "${SRC_PATH}" rev-parse "${remote}/${branch}")
-        PIN=""
-    else
-        if ! sha=$(git -C "${SRC_PATH}" rev-parse -q --verify "refs/tags/${VERSION}^{commit}"); then
-            echo "[ERROR] no release ${VERSION}; available:" \
-                 "$(git -C "${SRC_PATH}" tag -l 'v*' --sort=-v:refname | head -8 | tr '\n' ' ')"
-            exit 1
-        fi
-        PIN=${sha}
-        if ! git -C "${SRC_PATH}" show "${sha}:install.sh" | grep -q -- '--version)'; then
-            echo "[NOTE] ${VERSION} is older than install.sh --version; to" \
-                 "return to the newest version later:"
-            UNPIN="PC_SRC=${SRC_PATH} bash <(git -C ${SRC_PATH} show ${remote}/${branch}:install.sh) --version main"
-            echo "  ${UNPIN}"
-        fi
+    echo "[BUILD] the C helper for the K1's CPU (Docker image ${IMAGE}: about"
+    echo "        a minute the first time)"
+    # Debian's mipsel gcc with the NaN-2008 encoding: its libc headers are
+    # for the other encoding and lack one (empty) stub file, made here.
+    docker build -q -t "$IMAGE" - <<EOF || return 1
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+        gcc-mipsel-linux-gnu libc6-dev-mipsel-cross binutils-mipsel-linux-gnu \\
+    && rm -rf /var/lib/apt/lists/* \\
+    && mkdir -p /usr/mipsel-linux-gnu/include/gnu \\
+    && : > /usr/mipsel-linux-gnu/include/gnu/stubs-o32_hard_2008.h
+EOF
+    docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$2:/hdr:ro" -v "${PKGDIR}:/pc" "$IMAGE" \
+        mipsel-linux-gnu-gcc ${XFLAGS} -I /hdr \
+        -o "/pc/$(basename "$1")" /pc/phase_sk.c
+}
+
+# -------------------------------------------------------------- from a computer
+if [ -n "${HOST}" ]; then
+    SSH="ssh -o ConnectTimeout=15"
+    args=""
+    [ "$UNINSTALL" = 1 ] && args="$args -u"
+    [ "$CHECK" = 1 ] && args="$args --check"
+    [ "$RESTART" = 0 ] && args="$args --no-restart"
+    [ "$FORCE" = 1 ] && args="$args --force"
+    [ "$PURGE" = 1 ] && args="$args --purge"
+    if [ "$UNINSTALL" = 1 ]; then
+        # Nothing is built or pushed to remove something: this script alone
+        # runs on the printer, from a temporary copy (as for a check below).
+        remote="d=\$(mktemp -d) && trap 'rm -rf \"\$d\"' EXIT && tar xzf - -C \"\$d\""
+        remote="$remote && PC_REMOTE=1 KLIPPER_PATH='${KLIPPER_PATH}' sh \"\$d/install.sh\"${args}"
+        tar czf - -C "$SRC_PATH" install.sh | $SSH "$HOST" "$remote"
+        exit $?
     fi
-    # commits made here and on no remote branch or tag would be lost by the
-    # reset (local work): refuse, the user keeps them first
-    local own
-    own=$(git -C "${SRC_PATH}" rev-list --count HEAD --not --remotes --tags 2>/dev/null || echo 0)
-    if [ "${own}" != 0 ]; then
-        echo "[ERROR] ${SRC_PATH} has ${own} local commit(s) on no remote" \
-             "branch or tag; keep them first (e.g. git -C ${SRC_PATH} branch" \
-             "my-work), then switch back to ${branch} at its remote state" \
-             "(git -C ${SRC_PATH} reset --hard ${remote}/${branch}) and run" \
-             "this again"
+    if [ ! -f "${PKGDIR}/phase_sk.c" ] || [ ! -f "${PKGDIR}/__init__.py" ]; then
+        echo "[ERROR] no ${PKG} package next to $0"
         exit 1
     fi
-    git -C "${SRC_PATH}" reset --quiet --hard "${sha}"
-    echo "[VERSION] ${SRC_PATH} at ${VERSION} ($(git -C "${SRC_PATH}" describe --tags --always))"
-}
-# A new installation (no link, no update entry yet) starts on the newest
-# release of its channel: a fresh clone is on main, which also holds beta
-# and unreleased commits, and from there Moonraker's channel stable offers
-# nothing until the next release.  Existing installations are not moved.
-start_on_release() {
-    local conf branch remote channel=${CHANNEL:-stable} sha tag
-    local release='^v[0-9]+\.[0-9]+\.[0-9]+$'
-    [ "${channel}" != dev ] || return 0
-    if [ -e "${LINK}" ] || [ -L "${LINK}" ]; then return 0; fi
-    conf=$(moonraker_conf)
-    if [ -f "${conf}" ] && grep -qF "${SECTION}" "${conf}"; then return 0; fi
-    branch=$(git -C "${SRC_PATH}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    [ "${branch}" = main ] || return 0          # a development checkout
-    remote=$(git -C "${SRC_PATH}" config "branch.${branch}.remote" || echo origin)
-    git -C "${SRC_PATH}" fetch --quiet --tags "${remote}" 2>/dev/null || true
-    # newest first by date, as Moonraker picks them
-    [ "${channel}" = stable ] || release='^v[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$'
-    tag=$(git -C "${SRC_PATH}" for-each-ref --sort=-creatordate \
-              --merged="${remote}/${branch}" \
-              --format='%(refname:strip=2)' refs/tags 2>/dev/null | \
-          grep -E "${release}" | sed -n 1p || true)
-    if [ -z "${tag}" ]; then
-        echo "[NOTE] no ${channel} release found in ${SRC_PATH}; installing" \
-             "its current commit"; return 0
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' EXIT
+    echo "[SSH]   ${HOST}: the headers of its Klipper (they decide which C helper fits)"
+    if ! $SSH "$HOST" "cd '${KLIPPER_PATH}/klippy/chelper' && tar cf - ${HEADERS}" \
+            | tar xf - -C "$tmp" 2>/dev/null; then
+        echo "[ERROR] cannot read ${KLIPPER_PATH}/klippy/chelper on ${HOST}:"
+        echo "        not a K1 series printer, or SSH did not connect"
+        exit 1
     fi
-    sha=$(git -C "${SRC_PATH}" rev-parse "refs/tags/${tag}^{commit}")
-    [ "${sha}" != "$(git -C "${SRC_PATH}" rev-parse HEAD)" ] || return 0
-    if [ -n "$(git -C "${SRC_PATH}" status --porcelain --untracked-files=no)" ] || \
-            [ "$(git -C "${SRC_PATH}" rev-list --count HEAD --not --remotes --tags)" != 0 ]; then
-        echo "[NOTE] ${SRC_PATH} has local changes or commits: installing it" \
-             "as it is, not the ${channel} release ${tag}"; return 0
+    if ! fp=$(fingerprint "$tmp"); then
+        echo "[ERROR] ${HOST} has a Klipper without ${HEADERS}: not the K1 series Klipper"
+        exit 1
     fi
-    git -C "${SRC_PATH}" reset --quiet --hard "${sha}"
-    echo "[VERSION] newest ${channel} release: ${tag} (--channel beta: the" \
-         "newest beta; --channel dev: the newest commit)"
-}
-# Write (or drop) pinned_commit in our update entry
-set_pin() {
-    local conf
-    conf=$(moonraker_conf)
-    [ -f "${conf}" ] && grep -qF "${BEGIN}" "${conf}" || return 0
-    if grep -q "^pinned_commit: ${PIN:-none}\$" "${conf}"; then return 0; fi
-    if [ -z "${PIN}" ] && ! awk -v b="${BEGIN}" -v e="${END}" \
-            '$0==b{f=1} $0==e{f=0} f && /^pinned_commit:/{x=1} END{exit !x}' "${conf}"; then
-        return 0
-    fi
-    backup "${conf}"
-    awk -v b="${BEGIN}" -v e="${END}" -v pin="${PIN}" '
-        $0 == b { f = 1 }
-        f && /^pinned_commit:/ { next }
-        f && $0 == e { if (pin != "") print "pinned_commit: " pin; f = 0 }
-        { print }' "${conf}" > "${conf}.tmp" && mv "${conf}.tmp" "${conf}"
-    if [ -n "${PIN}" ]; then
-        echo "[MOONRAKER] updates pinned to ${VERSION} (${PIN:0:8}); back" \
-             "to the newest: ${UNPIN:-./install.sh --version main}"
-    else
-        echo "[MOONRAKER] update pin removed"
-    fi
-    restart_moonraker
-}
-
-# Add the [update_manager phase_correction] entry (once). Uses this
-# checkout's path and its git remote, so a deploy-key alias keeps working.
-register_moonraker() {
-    local conf origin branch path
-    conf=$(moonraker_conf)
-    if [ ! -f "${conf}" ]; then
-        echo "[WARN] ${conf} not found; add moonraker-update.conf by hand" \
-             "(or set MOONRAKER_CONF=)"; return
-    fi
-    if grep -qF "${SECTION}" "${conf}"; then
-        echo "[MOONRAKER] ${SECTION} already in ${conf}"
-        set_channel "${conf}"
-        return
-    fi
-    grep -qE '^\[update_manager\]' "${conf}" || \
-        echo "[WARN] ${conf} has no [update_manager] section; Moonraker's" \
-             "update manager may be disabled"
-    origin=$(git -C "${SRC_PATH}" remote get-url origin 2>/dev/null || true)
-    branch=$(git -C "${SRC_PATH}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    if [ -z "${origin}" ] || [ -z "${branch}" ] || [ "${branch}" = HEAD ]; then
-        echo "[WARN] ${SRC_PATH} is not a git checkout on a branch; no" \
-             "update entry added"; return
-    fi
-    path=${SRC_PATH/#${HOME}/\~}
-    backup "${conf}"
-    # appended to a copy, then moved over: never a half-written config
-    cp -p "${conf}" "${conf}.tmp"
-    {
-        echo ""
-        echo "${BEGIN}"
-        echo "${SECTION}"
-        echo "type: git_repo"
-        echo "path: ${path}"
-        echo "origin: ${origin}"
-        echo "primary_branch: ${branch}"
-        # stable: tagged releases only; beta: also vX.Y.Z-beta.N; dev: main
-        echo "channel: ${CHANNEL:-stable}"
-        echo "managed_services: klipper"
-        echo "info_tags:"
-        echo "  desc=Phase correction (Klipper plugin)"
-        [ -z "${PIN:-}" ] || echo "pinned_commit: ${PIN}"
-        echo "${END}"
-    } >> "${conf}.tmp" && mv "${conf}.tmp" "${conf}"
-    echo "[MOONRAKER] added ${SECTION} to ${conf} (backup next to it)"
-    restart_moonraker
-}
-# the channel of an entry this script added (between the markers);
-# without --channel only reports it
-set_channel() {
-    local conf=$1 cur
-    cur=$(python3 - "${conf}" "${BEGIN}" "${END}" <<'PY'
-import sys
-path, begin, end = sys.argv[1:]
-lines = open(path).read().split("\n")
-if begin in lines and end in lines[lines.index(begin):]:
-    i = lines.index(begin)
-    for x in lines[i:lines.index(end, i)]:
-        if x.split(":")[0].strip() == "channel":
-            print(x.split(":", 1)[1].strip())
-            break
-    else:
-        print("dev")              # Moonraker's default for git_repo
-else:
-    print("?")                    # added by hand: not touched
-PY
-)
-    if [ "${cur}" = "?" ]; then
-        [ -n "${CHANNEL}" ] && echo "[NOTE] the entry was not added by" \
-            "install.sh; set 'channel: ${CHANNEL}' in it by hand"
-        return 0
-    fi
-    if [ -z "${CHANNEL}" ] || [ "${CHANNEL}" = "${cur}" ]; then
-        echo "[MOONRAKER] update channel: ${cur}"
-        [ "${cur}" = dev ] && [ -z "${CHANNEL}" ] && echo "[NOTE] channel dev" \
-            "offers every commit on main; for tagged releases only:" \
-            "./install.sh --channel stable"
-        return 0
-    fi
-    backup "${conf}"
-    python3 - "${conf}" "${BEGIN}" "${END}" "${CHANNEL}" <<'PY'
-import sys
-path, begin, end, channel = sys.argv[1:]
-lines = open(path).read().split("\n")
-i = lines.index(begin)
-j = lines.index(end, i)
-for k in range(i, j):
-    if lines[k].split(":")[0].strip() == "channel":
-        lines[k] = "channel: " + channel
-        break
-else:
-    lines.insert(j, "channel: " + channel)
-open(path, "w").write("\n".join(lines))
-PY
-    echo "[MOONRAKER] update channel ${cur} -> ${CHANNEL} (backup next to it)"
-    restart_moonraker
-}
-unregister_moonraker() {
-    local conf
-    conf=$(moonraker_conf)
-    [ -f "${conf}" ] || return 0
-    if grep -qF "${BEGIN}" "${conf}"; then
-        # only a complete marker pair is removed: a lone begin marker (end
-        # deleted by hand) would otherwise take the rest of the file along
-        python3 - "${conf}" "${BEGIN}" "${END}" <<'PY' || {
-import sys
-path, begin, end = sys.argv[1:]
-lines = open(path).read().split("\n")
-if begin not in lines or end not in lines[lines.index(begin):]:
-    sys.exit(1)
-PY
-            echo "[NOTE] ${conf}: the end marker of the phase_correction" \
-                 "entry is missing; remove the entry by hand"
-            return 0; }
-        backup "${conf}"
-        python3 - "${conf}" "${BEGIN}" "${END}" <<'PY'
-import sys
-path, begin, end = sys.argv[1:]
-lines = open(path).read().split("\n")
-i = lines.index(begin)
-j = lines.index(end, i)
-if i and lines[i - 1] == "":
-    i -= 1
-open(path, "w").write("\n".join(lines[:i] + lines[j + 1:]))
-PY
-        echo "[MOONRAKER] removed ${SECTION} from ${conf} (backup next to it)"
-        restart_moonraker
-    elif grep -qF "${SECTION}" "${conf}"; then
-        echo "[NOTE] ${SECTION} in ${conf} was added by hand; remove it" \
-             "yourself and restart Moonraker"
-    fi
-}
-
-# Read-only diagnosis of Moonraker updates (plus one update check = git
-# fetch, which is what Mainsail's refresh button does).
-check_updates() {
-    local conf origin cfg_origin cfg_channel tag st ok=1
-    conf=$(moonraker_conf)
-    origin=$(git -C "${SRC_PATH}" remote get-url origin 2>/dev/null || true)
-    echo "checkout:   ${SRC_PATH}"
-    echo "git remote: ${origin:-none}"
-    echo "branch:     $(git -C "${SRC_PATH}" rev-parse --abbrev-ref HEAD 2>/dev/null)"
-    if [ ! -f "${conf}" ]; then
-        echo "[PROBLEM] ${conf} not found (set MOONRAKER_CONF=)"; return 1
-    fi
-    if ! grep -qF "${SECTION}" "${conf}"; then
-        echo "[PROBLEM] ${SECTION} is not in ${conf}: run ./install.sh" \
-             "(it adds it) or add moonraker-update.conf by hand"; ok=0
-    else
-        cfg_origin=$(awk -v s="${SECTION}" '
-            $0 == s { f = 1; next } /^\[/ { f = 0 }
-            f && /^origin *:/ { sub(/^origin *: */, ""); print; exit }' "${conf}")
-        echo "configured origin: ${cfg_origin:-none}"
-        cfg_channel=$(awk -v s="${SECTION}" '
-            $0 == s { f = 1; next } /^\[/ { f = 0 }
-            f && /^channel *:/ { sub(/^channel *: */, ""); print; exit }' "${conf}")
-        echo "update channel: ${cfg_channel:-dev (not set: the Moonraker default)}"
-        case "${cfg_channel:-dev}" in
-            stable|beta)
-                # Moonraker offers a tag only if it contains the current
-                # commit: on a commit after the newest release nothing
-                # shows up until the next release (not a fault)
-                tag=$(git -C "${SRC_PATH}" describe --tags --abbrev=0 \
-                      2>/dev/null || true)
-                if [ -n "${tag}" ] && [ "$(git -C "${SRC_PATH}" rev-list \
-                        --count "${tag}..HEAD" 2>/dev/null || echo 0)" != 0 ]; then
-                    echo "[NOTE] the checkout is past the newest release" \
-                         "${tag}: channel ${cfg_channel} offers the next" \
-                         "release, not the commits in between"
-                fi ;;
-            dev) ;;
-            *) echo "[PROBLEM] channel: ${cfg_channel} in ${SECTION}; use" \
-                    "stable, beta or dev"; ok=0 ;;
-        esac
-        if [ -n "${origin}" ] && [ "${cfg_origin}" != "${origin}" ]; then
-            echo "[PROBLEM] origin in ${conf} differs from the checkout's git" \
-                 "remote; Moonraker marks the repo invalid. Set origin:" \
-                 "${origin} and restart Moonraker"; ok=0
+    lib="${PKGDIR}/phase_sk-${fp}.so"
+    echo "[SSH]   ${HOST}: its Klipper needs phase_sk-${fp}.so"
+    if [ -f "$lib" ]; then
+        echo "[BUILD] $(basename "$lib") is built already"
+    elif [ "$CHECK" = 1 ]; then
+        if [ -n "${CROSS:-}" ] || command -v docker >/dev/null 2>&1; then
+            echo "[BUILD] $(basename "$lib") would be built on this computer"
+        else
+            echo "[ERROR] no Docker and no CROSS=: the C helper cannot be built on this computer"
+            exit 1
         fi
+    else
+        build_helper "$lib" "$tmp" || {
+            echo "[ERROR] the C helper could not be built (see above)"
+            exit 1
+        }
     fi
-    if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes" \
-            git -C "${SRC_PATH}" fetch --dry-run origin >/dev/null 2>&1; then
-        echo "[PROBLEM] git fetch fails or needs a password/key prompt" \
-             "(network? origin moved?); Moonraker cannot update." \
-             "Try: git -C ${SRC_PATH} fetch origin"; ok=0
+    if [ "$CHECK" = 1 ]; then
+        # A check leaves nothing on the printer: a copy of the plugin and of
+        # this script goes through /tmp (a RAM disk there) and is removed again.
+        remote="d=\$(mktemp -d) && trap 'rm -rf \"\$d\"' EXIT && tar xzf - -C \"\$d\""
+        remote="$remote && PC_REMOTE=1 KLIPPER_PATH='${KLIPPER_PATH}' sh \"\$d/install.sh\"${args}"
+        tar czf - -C "$SRC_PATH" --exclude='__pycache__' --exclude='*.pyc' \
+                --exclude="${PKG}/phase_sk-*" "$PKG" install.sh \
+            | $SSH "$HOST" "$remote"
+        exit $?
     fi
-    [ -n "$(git -C "${SRC_PATH}" status --porcelain -uno)" ] && {
-        echo "[PROBLEM] the checkout has local changes; Moonraker refuses" \
-             "to update a dirty repo (git status)"; ok=0; }
-    # the refresh fetches; wait for it, the status is not final before
-    curl -s --max-time 90 -X POST \
-        "${MOONRAKER}/machine/update/refresh?name=phase_correction" \
-        >/dev/null 2>&1 || true
-    st=$(api GET /machine/update/status | python3 -c '
-import sys, json
-try:
-    v = json.load(sys.stdin)["result"]["version_info"].get("phase_correction")
-except Exception:
-    print("Moonraker not reachable"); sys.exit()
-if not v:
-    print("Moonraker has no phase_correction entry (restart Moonraker?)")
-else:
-    print("moonraker: valid=%s dirty=%s detached=%s version=%s remote=%s" % (
-        v.get("is_valid"), v.get("is_dirty"), v.get("detached"),
-        v.get("version"), v.get("remote_version")))
-    for k in ("warnings", "anomalies", "git_messages"):
-        for m in v.get(k) or []:
-            print("  %s: %s" % (k, m))' 2>/dev/null || true)
-    echo "${st:-Moonraker not reachable}"
-    echo "Note: Moonraker looks for updates by itself only every" \
-         "refresh_interval (default 672 h = 4 weeks); press the refresh" \
-         "button in Mainsail/Fluidd's update manager to look now."
-    [ "${ok}" = 1 ] || return 1
-    echo "[OK] no problem found in the setup"
-}
-
-# --check: exit status 1 when a problem was found
-if [ "${CHECK}" = 1 ]; then
-    if check_updates; then exit 0; else exit 1; fi
+    echo "[SSH]   ${HOST}: pushing the plugin to ${REMOTE_DIR}"
+    tar czf - -C "$SRC_PATH" --exclude='__pycache__' --exclude='*.pyc' \
+            --exclude="${PKG}/phase_sk-*" \
+            "$PKG" install.sh README.md LICENSE \
+        | $SSH "$HOST" "mkdir -p '${REMOTE_DIR}' && tar xzf - -C '${REMOTE_DIR}' && chown -R 0:0 '${REMOTE_DIR}' 2>/dev/null; true" || {
+            echo "[ERROR] could not push the plugin"
+            exit 1
+        }
+    cat "$lib" \
+        | $SSH "$HOST" "cat > '${REMOTE_DIR}/${PKG}/$(basename "$lib")'" || {
+            echo "[ERROR] could not push the C helper"
+            exit 1
+        }
+    # The rest runs on the printer.
+    exec $SSH "$HOST" "PC_REMOTE=1 KLIPPER_PATH='${KLIPPER_PATH}' sh '${REMOTE_DIR}/install.sh'${args}"
 fi
 
-# the web panel: a failure (no nginx, another web server, no sudo) is a
-# note, never a failed install - the plugin works without it
-panel() {
-    local site found=""
-    for site in ${NGINX_SITE:-} /etc/nginx/sites-available/mainsail \
-                /etc/nginx/sites-available/fluidd; do
-        [ -n "${site}" ] && [ -f "${site}" ] && found=1 && break
+# -------------------------------------------------------------- on the printer
+CHELPER=${KLIPPER_PATH}/klippy/chelper
+LINK=${KLIPPER_PATH}/klippy/extras/${PKG}
+if [ ! -d "${KLIPPER_PATH}/klippy/extras" ] || [ ! -d "$CHELPER" ]; then
+    echo "[ERROR] no K1 series Klipper at ${KLIPPER_PATH} (no klippy/extras or klippy/chelper):"
+    echo "        on the printer it is /usr/share/klipper; set KLIPPER_PATH= if yours is elsewhere"
+    exit 1
+fi
+
+if [ -z "$PY" ]; then
+    for p in /usr/share/klippy-env/bin/python "${KLIPPER_PATH}/klippy-env/bin/python" \
+             "${KLIPPER_PATH}/klippy/env/bin/python" "${HOME}/klippy-env/bin/python"; do
+        if [ -x "$p" ]; then
+            PY=$p
+            break
+        fi
     done
-    if [ -z "${found}" ]; then
-        [ "${1:-}" = "-u" ] && return 0
-        echo "[NOTE] web panel not installed: no nginx site of Mainsail or" \
-             "Fluidd found (NGINX_SITE=... web/install-panel.sh installs it" \
-             "on another setup; --no-panel skips this)"
-        return 0
+fi
+have_py=0
+if [ -n "$PY" ] && [ -x "$PY" ]; then
+    have_py=1
+fi
+
+ours() {   # is $1 a symlink to this plugin directory?
+    [ -L "$1" ] || return 1
+    t=$(readlink -f "$1")
+    [ "$t" = "$(readlink -f "$PKGDIR")" ] && return 0
+    # a check or an uninstall from a computer runs a temporary copy: the
+    # link to the copy install.sh pushes counts as ours too
+    if [ "$TRANSIENT" = 1 ]; then
+        [ "$t" = "$(readlink -f "${REMOTE_DIR}/${PKG}")" ]
+    else
+        return 1
     fi
-    "${SRC_PATH}/web/install-panel.sh" "$@" || \
-        echo "[WARN] web panel ${1:+removal }failed (see above); the plugin" \
-             "itself is ${1:+un}installed. Retry: web/install-panel.sh $*"
 }
 
-[ "${FORCE}" = 1 ] || check_idle
-if [ "${UNINSTALL}" = 1 ]; then
-    check_foreign "${LINK}"
-    rm -f "${LINK}"
-    echo "[UNINSTALL] removed ${LINK}"
-    [ "${MOONRAKER_REG}" = 1 ] && unregister_moonraker
-    [ "${PANEL}" = 1 ] && panel -u
-    echo "Next: remove [phase_correction] from printer.cfg, then restart" \
-         "Klipper. Reports in <config dir>/phase_correction/ are kept."
+klippy() {   # STATE | PRINTING | PLUGIN | ALL: what the running Klipper says
+    if [ "$have_py" != 1 ]; then
+        echo unknown
+        return 0
+    fi
+    "$PY" - "$@" 2>/dev/null <<'PYEOF' || echo offline
+# A client of Klipper's Unix socket in the protocol of the K1 series Klipper
+# (that of Klipper before 2020): a JSON request, a JSON answer, each ended
+# by \x03.  No libraries, no Moonraker.
+import json, os, socket, sys
+
+
+def offline():
+    print("offline")
+    sys.exit(0)
+
+
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10.0)
+    s.connect(os.environ.get("KLIPPY_UDS", "/tmp/klippy_uds"))
+except OSError:
+    offline()
+
+
+def call(method, params, ident):
+    s.sendall(json.dumps({"id": ident, "method": method,
+                          "params": params}).encode() + b"\x03")
+    buf = b""
+    while b"\x03" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            raise EOFError
+        buf += chunk
+    return json.loads(buf.split(b"\x03", 1)[0].decode())
+
+
+def status(r, name):
+    return ((r.get("result") or {}).get("status") or {}).get(name, {})
+
+
+def query(name):
+    return status(call("objects/query", {"objects": {name: None}}, 2), name)
+
+
+def state():
+    return (call("info", {}, 1).get("result") or {}).get("state") or "unknown"
+
+
+def plugin():
+    # objects/query answers {} for what does not exist: ask the list first
+    objects = call("objects/list", {}, 1).get("result") or {}
+    if "phase_correction" not in objects.get("objects", []):
+        return "not loaded (no phase_correction object)"
+    st = query("phase_correction")
+    return ("version %s, enabled %s, active %s, profile %s, "
+            "stuck %s, broken %s"
+            % (st.get("version"), st.get("enabled"),
+               json.dumps(st.get("active"), sort_keys=True),
+               st.get("profile") or "none",
+               json.dumps(st.get("stuck"), sort_keys=True),
+               st.get("broken")))
+
+
+what = sys.argv[1]
+try:
+    if what == "STATE":
+        print(state())
+    elif what == "PRINTING":
+        print(query("print_stats").get("state") or "unknown")
+    elif what == "PLUGIN":
+        print(plugin())
+    else:                                  # ALL: one connection for the report
+        print(state())                      # (each client that disconnects
+        print(query("print_stats").get("state") or "unknown")   # makes the
+        print(plugin())                     # K1 Klipper log an ERROR line)
+except (EOFError, OSError, ValueError, socket.timeout):
+    offline()
+PYEOF
+}
+
+klippy_running() {
+    # the pid is checked to be a number first: BusyBox's kill -0 "" succeeds
+    [ -r "$PIDFILE" ] || return 1
+    _pid=$(cat "$PIDFILE" 2>/dev/null)
+    case "${_pid}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${_pid}" -gt 1 ] && kill -0 "${_pid}" 2>/dev/null
+}
+
+section_line() {   # the line of [phase_correction] in printer.cfg, or nothing
+    grep -n -E '^\[phase_correction\][[:space:]]*(#.*)?$' "$CONFIG" 2>/dev/null \
+        | head -n 1 | cut -d: -f1
+}
+
+helper_report() {   # HELPER = the helper file to keep, "" when gcc builds it
+    HELPER=
+    if ! fp=$(fingerprint "$CHELPER"); then
+        say ERROR "cannot read ${HEADERS} in ${CHELPER}"
+        return 1
+    fi
+    HELPER="${PKGDIR}/phase_sk-${fp}.so"
+    pushed="${REMOTE_DIR}/${PKG}/phase_sk-${fp}.so"
+    if [ -f "$HELPER" ]; then
+        say OK "C helper: $(basename "$HELPER") fits this Klipper"
+    elif [ "$TRANSIENT" = 1 ] && [ -f "$pushed" ]; then
+        HELPER=""
+        say OK "C helper: $(basename "$pushed") is on the printer (pushed by ./install.sh --host)"
+    elif command -v gcc >/dev/null 2>&1; then
+        HELPER=
+        say OK "gcc $(gcc -dumpversion 2>/dev/null): builds the C helper at the first start"
+    elif [ "$TRANSIENT" = 1 ]; then
+        say NOTE "C helper: built on the computer and pushed by ./install.sh --host"
+    else
+        say ERROR "no C helper for this Klipper and no gcc. From a computer with Docker,"
+        echo "        ./install.sh --host <this printer>   builds it and pushes it"
+    fi
+    [ -n "$HELPER" ]
+}
+
+report() {
+    if [ -L "$LINK" ]; then
+        echo "plugin:  $(readlink "$LINK")"
+        echo "Klipper: ${KLIPPER_PATH} (linked)"
+    else
+        echo "plugin:  ${PKGDIR}"
+        echo "Klipper: ${KLIPPER_PATH} (not linked)"
+    fi
+    if [ "$TRANSIENT" = 1 ]; then
+        echo "         (a temporary copy of this script, for this run only)"
+    fi
+    echo "Python:  ${PY:-not found; set PY=}"
+    echo "config:  ${CONFIG}"
+    echo
+    if [ "$TRANSIENT" = 1 ] && [ -f "${PKGDIR}/__init__.py" ] \
+            && [ -d "${REMOTE_DIR}/${PKG}" ] \
+            && [ "$(readlink -f "${REMOTE_DIR}/${PKG}")" != "$(readlink -f "$PKGDIR")" ]; then
+        a=$(cat "${REMOTE_DIR}/${PKG}"/*.py "${REMOTE_DIR}/${PKG}/phase_sk.c" 2>/dev/null | sha256)
+        b=$(cat "${PKGDIR}"/*.py "${PKGDIR}/phase_sk.c" 2>/dev/null | sha256)
+        if [ -n "$a" ] && [ "$a" = "$b" ]; then
+            say OK "the installed plugin is this version"
+        else
+            say NOTE "the installed plugin is another version than this one: ./install.sh --host updates it"
+        fi
+    fi
+    if ours "$LINK"; then
+        say OK "linked: ${LINK}"
+    elif [ -e "$LINK" ] || [ -L "$LINK" ]; then
+        say ERROR "${LINK} exists and is not a link to ${PKGDIR}:"
+        echo "        remove it by hand if it is an old copy, then run this again"
+    elif [ "$UNINSTALL" = 1 ]; then
+        say NOTE "${LINK} is not there"
+    elif [ "$CHECK" = 1 ]; then
+        say ERROR "not linked (${LINK}): run ./install.sh without --check"
+    else
+        say NOTE "not linked yet: ${LINK} is made below"
+    fi
+    if [ "$UNINSTALL" = 0 ]; then
+        helper_report
+        if [ "$have_py" != 1 ]; then
+            say ERROR "Klipper's Python not found: set PY=<path to klippy-env/bin/python>"
+        elif v=$("$PY" -c 'import numpy; print(numpy.__version__)' 2>/dev/null); then
+            say OK "numpy ${v} in Klipper's Python: PHASE_CORRECTION_CALIBRATE can run"
+        else
+            say NOTE "no numpy in Klipper's Python: PHASE_CORRECTION_CALIBRATE and _VERIFY"
+            echo "        cannot run until it is installed there; the correction itself"
+            echo "        does not need it"
+        fi
+    fi
+    if [ ! -f "$CONFIG" ]; then
+        say ERROR "no printer.cfg at ${CONFIG}: set CONFIG="
+    elif n=$(section_line); [ -n "$n" ]; then
+        if grep -q -F "$BEGIN" "$CONFIG"; then
+            say OK "${SECTION} is in printer.cfg (line ${n}, added by install.sh)"
+        else
+            say NOTE "${SECTION} is in printer.cfg (line ${n}, by hand): left as it is"
+            if [ "$UNINSTALL" = 1 ]; then
+                echo "        -u comments it out"
+            fi
+        fi
+    elif [ "$UNINSTALL" = 1 ]; then
+        say NOTE "${SECTION} is not in printer.cfg"
+    elif [ "$CHECK" = 1 ]; then
+        say NOTE "${SECTION} is not in printer.cfg yet: added below"
+    fi
+    if [ "$have_py" = 1 ] && [ -x "$SERVICE" ] && [ "$(id -u)" != 0 ]; then
+        if [ ! -w "${KLIPPER_PATH}/klippy/extras" ] || [ ! -w "$(dirname "$CONFIG")" ]; then
+            say ERROR "Klipper's directories belong to another user: run this as that user (root)"
+        fi
+    fi
+    running=unknown; job=unknown; st=unknown
+    if [ -x "$SERVICE" ] && klippy_running; then
+        out=$(klippy ALL)
+        running=$(printf '%s\n' "$out" | sed -n 1p)
+        job=$(printf '%s\n' "$out" | sed -n 2p)
+        st=$(printf '%s\n' "$out" | sed -n 3p)
+        [ -n "$running" ] || running=offline
+        [ -n "$job" ] || job=offline
+        [ -n "$st" ] || st=offline
+        say OK "Klipper runs (${running}); print job: ${job}"
+    elif [ -x "$SERVICE" ]; then
+        say NOTE "Klipper is not running: the service script starts it"
+    else
+        say NOTE "no ${SERVICE}: restart Klipper yourself"
+    fi
+    case "$st" in
+        'not loaded'*|offline|unknown)
+            say NOTE "the running Klipper: ${st}" ;;
+        *)
+            say OK "the running Klipper has the plugin: ${st}" ;;
+    esac
+}
+
+content_id() {   # everything of the plugin Klipper runs (see STAMP)
+    cat "${PKGDIR}"/*.py "${PKGDIR}/phase_sk.c" "$HELPER" 2>/dev/null | sha256
+}
+
+backup() {   # a copy of printer.cfg before it is changed; prints its path
+    b=${CONFIG}.before-phase_correction.$(date +%Y%m%d-%H%M%S)
+    cp -p "$CONFIG" "$b" && echo "$b"
+}
+
+add_section() {   # before Klipper's SAVE_CONFIG block, else at the end
+    tmp=${CONFIG}.phase_correction.tmp
+    lines=$(wc -l < "$CONFIG")
+    n=$(grep -n -F "$SAVE" "$CONFIG" | head -n 1 | cut -d: -f1)
+    {
+        if [ -n "$n" ]; then
+            head -n $((n - 1)) "$CONFIG"    # SAVE_CONFIG rewrites all after its marker
+        else
+            cat "$CONFIG"
+            if [ -n "$(tail -c 1 "$CONFIG")" ]; then
+                echo                        # end the last line
+            fi
+        fi
+        echo
+        echo "$BEGIN"
+        echo "$SECTION"
+        echo "steppers: stepper_x, stepper_y"
+        echo "$END"
+        if [ -n "$n" ]; then
+            tail -n +"$n" "$CONFIG"
+        fi
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+    if [ "$(grep -c -E '^\[phase_correction\]' "$tmp")" != 1 ] \
+            || [ "$(wc -l < "$tmp")" -lt $((lines + 5)) ]; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$CONFIG"
+}
+
+remove_section() {   # the block this script added.  A section written by hand
+    tmp=${CONFIG}.phase_correction.tmp   # is commented out, never deleted
+    lines=$(wc -l < "$CONFIG")
+    awk -v begin="$BEGIN" -v end="$END" \
+        -v tag="# phase_correction (switched off by install.sh -u): " '
+        function keep(line) {            # a section by hand: only what Klipper
+            if (off && line !~ /^[ \t]*(#.*)?$/)   # would read gets the tag;
+                print tag line            # comment lines (#*# data) and blank
+            else                          # ones stay as they are
+                print line
+        }
+        {
+            if (skip) {
+                if ($0 == end) skip = 0
+                next
+            }
+            if (held) {
+                held = 0
+                if ($0 != begin) keep(last)   # our blank line before the block: dropped
+            }
+            if ($0 == begin) { skip = 1; next }
+            if ($0 ~ /^\[phase_correction\][ \t]*(#.*)?$/) { off = 1; tagged = 1 }
+            else if (off && /^\[/) off = 0
+            if ($0 == "") { last = $0; held = 1; next }
+            keep($0)
+        }
+        END { if (held) keep(last); exit(tagged ? 0 : 1) }' \
+        "$CONFIG" > "$tmp"
+    COMMENTED=$?
+    if [ "$(grep -c -E '^\[phase_correction\]' "$tmp")" != 0 ] \
+            || [ "$(wc -l < "$tmp")" -gt "$lines" ] || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$CONFIG"
+    return 0
+}
+
+# ------------------------------------------------------------------ the service
+would_replace_config() {   # does the start script replace printer.cfg?
+    rom=${KLIPPER_PATH}/config        # it does when the Version headers differ
+    if [ ! -d "$rom" ] || [ ! -f "$CONFIG" ]; then
+        return 1
+    fi
+    v=$(head -n 10 "$CONFIG" | grep -w Version | awk '{print $3}')
+    if [ -z "$v" ]; then
+        return 1
+    fi
+    for f in "${rom}"/*/printer.cfg; do
+        if [ -f "$f" ] && [ "$(head -n 10 "$f" | grep -w Version | awk '{print $3}')" = "$v" ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+show_log() {   # what the plugin logged since LOGFROM ("phase_correction: ...";
+    if [ -f "$LOG" ]; then          # a client's list of objects is not that)
+        tail -n +"$LOGFROM" "$LOG" | grep -F "phase_correction: " \
+            | cut -c39- | cut -c1-150 | head -n 12 | sed 's/^/    /'
+    fi
+}
+
+plugin_blamed() {   # do the new log lines name the plugin in an error?
+    [ -f "$LOG" ] || return 1
+    new=$(tail -n +"$LOGFROM" "$LOG")
+    named=$(printf '%s\n' "$new" | grep -F "phase_correction" \
+            | grep -E -i 'error|traceback|exception|not valid|not found|no module|refus|shut' \
+            | head -n 1)
+    [ -z "$named" ] || return 0
+    # or a traceback through the plugin's code
+    named=$(printf '%s\n' "$new" \
+            | grep -E '^[[:space:]]*File ".*phase_correction/' | head -n 1)
+    [ -n "$named" ]
+}
+
+wait_ready() {   # STATE = state of Klipper when it settled; LOGFROM = new log lines
+    i=0
+    STATE=unknown
+    while [ "$i" -lt 75 ]; do          # up to 150 s
+        sleep "${POLL:-2}"
+        i=$((i + 1))
+        STATE=$(klippy STATE)
+        case "$STATE" in
+            ready|error|shutdown)
+                break ;;
+        esac
+        if [ "$i" -gt 15 ] && ! klippy_running; then
+            STATE=dead
+            break
+        fi
+    done
+    LOGFROM=$((before + 1))
+    if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -lt "$before" ]; then
+        LOGFROM=1                       # a new log file
+    fi
+}
+
+preflight_restart() {   # what must hold before anything changes and Klipper
+    if [ "$RESTART" != 1 ] || [ ! -x "$SERVICE" ]; then   # is restarted
+        return 0
+    fi
+    st=$(klippy PRINTING)
+    case "$st" in
+        printing|paused)
+            if [ "$FORCE" != 1 ]; then
+                say ERROR "a print job is ${st}: nothing changes and nothing restarts until it"
+                echo "        is done.  (--no-restart does it without a restart; --force restarts)"
+                return 3
+            fi ;;
+    esac
+    if would_replace_config && [ "$FORCE" != 1 ]; then
+        say ERROR "nothing changes: ${SERVICE} would replace printer.cfg by the vendor's"
+        echo "        when it starts Klipper, their Version headers differ.  Fix the header,"
+        echo "        or --force"
+        return 3
+    fi
+    return 0
+}
+
+restart() {   # the Klipper service, then wait for it
+    if [ "$UNCHANGED" = 1 ]; then
+        echo "[INSTALL] Klipper runs ready with these very files: not restarted"
+        return 0
+    fi
+    if [ "$RESTART" != 1 ]; then
+        say NOTE "Klipper is not restarted (--no-restart).  Restart it yourself while"
+        echo "        nothing prints:  ${SERVICE} restart"
+        return 0
+    fi
+    if [ ! -x "$SERVICE" ]; then
+        say NOTE "no ${SERVICE} here: restart Klipper yourself while nothing prints"
+        return 0
+    fi
+    echo "[RESTART] ${SERVICE} restart"
+    before=$(wc -l < "$LOG" 2>/dev/null)
+    before=${before:-0}
+    if ! out=$("$SERVICE" restart 2>&1); then
+        printf '%s\n' "$out" | tail -n 5 | sed 's/^/    /'
+        say ERROR "the service script failed"
+        return 1
+    fi
+    wait_ready
+    return 0
+}
+
+rollback() {   # Klipper did not come up with the plugin: back to how it was
+    # (unconditional: it ran before, and the plugin is what changed)
+    echo
+    echo "[ROLLBACK] Klipper did not start with the plugin: removing it again"
+    rm -f "$LINK" "$STAMP"
+    if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then
+        cp -p "$BACKUP" "$CONFIG"
+    else
+        remove_section || true
+    fi
+    before=$(wc -l < "$LOG" 2>/dev/null)
+    before=${before:-0}
+    "$SERVICE" restart >/dev/null 2>&1
+    wait_ready
+    echo "[ROLLBACK] Klipper is '$(klippy STATE)' again without the plugin;"
+    echo "          the running Klipper: $(klippy PLUGIN)"
+    say ERROR "the plugin is not installed.  The log lines above say why (also in ${LOG})"
+}
+
+purge() {
+    if [ "$PURGE" != 1 ]; then
+        return 0
+    fi
+    if [ "$SRC_PATH" = "$REMOTE_DIR" ] || [ "${PC_REMOTE:-0}" = 1 ]; then
+        cd / && rm -rf "$REMOTE_DIR" && echo "[UNINSTALL] removed ${REMOTE_DIR}"
+    else
+        echo "[UNINSTALL] ${SRC_PATH} stays (only the copy in ${REMOTE_DIR} is removed)"
+    fi
+}
+
+next_steps() {
+    echo
+    echo "Next:"
+    echo "  1. Home the printer and clear the bed: the calibration moves the toolhead"
+    echo "     across it at up to 450 mm/s."
+    echo "  2. PHASE_CORRECTION_CALIBRATE    about 12 minutes for two motors"
+    echo "  3. PHASE_CORRECTION_VERIFY       about 7 minutes"
+}
+
+report
+if [ "$CHECK" = 1 ]; then
+    if [ "$missing" = 0 ]; then
+        echo "[OK] nothing missing"
+    else
+        echo "[CHECK] see above"
+    fi
+    exit "$missing"
+fi
+if [ "$missing" != 0 ]; then
+    echo
+    echo "[INSTALL] nothing done: fix the above first"
+    exit 1
+fi
+
+if [ "$UNINSTALL" = 1 ]; then
+    # Something to remove, so a restart may follow: what must hold for that
+    # holds before anything changes.
+    if ours "$LINK" || { [ -f "$CONFIG" ] && [ -n "$(section_line)" ]; }; then
+        preflight_restart || exit $?
+    fi
+    changed=0
+    if [ -e "$LINK" ] || [ -L "$LINK" ]; then
+        if ours "$LINK"; then
+            rm -f "$LINK" "$STAMP"
+            echo "[UNINSTALL] removed ${LINK}"
+            changed=1
+        else
+            say ERROR "${LINK} is not a link to ${PKGDIR}: not touched"
+            echo "        (an old copy? remove it by hand)"
+            exit 1
+        fi
+    fi
+    if [ -f "$CONFIG" ] && [ -n "$(section_line)" ]; then
+        if ! BACKUP=$(backup); then
+            say ERROR "cannot copy ${CONFIG}: it is not changed"
+            exit 1
+        fi
+        if ! remove_section; then
+            say ERROR "cannot rewrite ${CONFIG}: it is not changed"
+            exit 1
+        fi
+        echo "[UNINSTALL] ${SECTION} out of ${CONFIG} (the file as it was: ${BACKUP})"
+        if [ "$COMMENTED" = 0 ]; then
+            echo "          a section written by hand is commented out there"
+        fi
+        changed=1
+    fi
+    if [ "$changed" = 1 ]; then
+        restart || exit $?
+        if [ "$RESTART" = 1 ] && [ -x "$SERVICE" ]; then
+            case "$STATE" in
+                ready) echo "[UNINSTALL] Klipper is up again without the plugin" ;;
+                *) echo "[UNINSTALL] Klipper did not come up (state: ${STATE}): see ${LOG}" ;;
+            esac
+        fi
+    else
+        echo "[UNINSTALL] nothing was installed"
+    fi
+    purge
+    pdir=$(dirname "$CONFIG")/${PKG}
+    rmdir "$pdir" 2>/dev/null          # never calibrated: the plugin's empty directory
+    if [ -d "$pdir" ]; then
+        echo "The profile and the reports stay in ${pdir}/"
+    else
+        echo "Nothing of the plugin is left in $(dirname "$CONFIG")/"
+    fi
     exit 0
 fi
 
-PIN=""; UNPIN=""
-if [ -n "${VERSION}" ]; then checkout_version; else start_on_release; fi
-check_foreign "${LINK}"
-# a second copy in klippy/extras would shadow or clash with the plugin link
-if [ "${DEST}" != "${KLIPPER_PATH}/klippy/extras" ]; then
-    check_foreign "${KLIPPER_PATH}/klippy/extras/${PKG}"
+# Does Klipper have to restart?  Not when it runs ready with these very
+# files (the stamp of the last start that was checked); anything else (other
+# files, not loaded, not ready) restarts.  Decided before anything changes.
+if [ "$RESTART" = 1 ] && [ -x "$SERVICE" ] && [ -f "$STAMP" ] \
+        && ours "$LINK" && [ -n "$(section_line)" ] \
+        && [ "$(cat "$STAMP")" = "$(content_id)" ] \
+        && [ "$(klippy STATE)" = ready ]; then
+    st=$(klippy PLUGIN)
+    case "$st" in
+        'not loaded'*) ;;
+        *) UNCHANGED=1 ;;
+    esac
 fi
-command -v gcc >/dev/null || { echo "[ERROR] gcc needed"; exit 1; }
-PY=$( (curl -s --max-time 3 "${MOONRAKER}/printer/info" 2>/dev/null ||
-       wget -qO- "${MOONRAKER}/printer/info" 2>/dev/null) | \
-     python3 -c 'import sys,json;print(json.load(sys.stdin)["result"]["python_path"])' \
-     2>/dev/null || true)
-PY=${PY:-"${HOME}/klippy-env/bin/python"}
-"${PY}" -c 'import numpy' 2>/dev/null || \
-    echo "[WARN] numpy missing in ${PY}: PHASE_CORRECTION_CALIBRATE/VERIFY" \
-         "need it -> $(dirname "${PY}")/pip install numpy"
-matplotlib_check
-ln -sfnT "${LINK_TARGET}" "${LINK}"
-rm -f "${LINK_TARGET}"/phase_sk*.so* "${LINK_TARGET}"/phase_sk*.tmp
-echo "[INSTALL] ${LINK} -> ${LINK_TARGET}"
-[ "${MOONRAKER_REG}" = 1 ] && register_moonraker
-[ "${MOONRAKER_REG}" = 1 ] && [ -n "${VERSION}" ] && set_pin
-[ "${PANEL}" = 1 ] && panel
-echo "Next: add [phase_correction] to printer.cfg (see docs/configuration.md)," \
-     "then restart the Klipper service while nothing is printing:" \
-     "sudo systemctl restart klipper (Mainsail: Service Control > Klipper)." \
-     "A plain RESTART may not load the new plugin."
+preflight_restart || exit $?
+
+if ! ours "$LINK"; then
+    if ! ln -sfn "$PKGDIR" "$LINK"; then
+        say ERROR "cannot make ${LINK}"
+        exit 1
+    fi
+    echo "[INSTALL] ${LINK} -> ${PKGDIR}"
+fi
+for f in "${PKGDIR}"/phase_sk-*; do    # helpers of other sources are not loaded
+    if [ -e "$f" ] && [ "$f" != "$HELPER" ]; then
+        rm -f "$f"
+    fi
+done
+if [ -z "$(section_line)" ]; then
+    if ! BACKUP=$(backup); then
+        say ERROR "cannot copy ${CONFIG}: it is not changed"
+        exit 1
+    fi
+    if ! add_section; then
+        say ERROR "cannot add the section to ${CONFIG}: it is not changed"
+        exit 1
+    fi
+    echo "[INSTALL] ${SECTION} in ${CONFIG} (the file as it was: ${BACKUP})"
+fi
+restart || exit $?
+if [ "$UNCHANGED" = 1 ] || [ "$RESTART" != 1 ] || [ ! -x "$SERVICE" ]; then
+    next_steps
+    exit 0
+fi
+
+case "$STATE" in
+    dead)
+        echo "[ERROR] Klipper is not running after the restart with the plugin"
+        show_log
+        rollback
+        exit 1 ;;
+    ready)
+        st=$(klippy PLUGIN)
+        case "$st" in
+            'not loaded'*)
+                say ERROR "Klipper is up, but did not load the plugin: ${st}"
+                echo "    is ${SECTION} in the config Klipper reads (${CONFIG})?"
+                exit 1 ;;
+        esac
+        echo "[OK] Klipper is up with the plugin: ${st}"
+        show_log
+        content_id > "$STAMP" 2>/dev/null
+        next_steps
+        exit 0 ;;
+esac
+echo "[ERROR] Klipper did not come up with the plugin (state: ${STATE})"
+show_log
+if plugin_blamed; then
+    rollback
+    exit 1
+fi
+echo "    The log does not name the plugin.  Its last lines:"
+if [ -f "$LOG" ]; then
+    tail -n +"$LOGFROM" "$LOG" | tail -n 12 | cut -c1-160 | sed 's/^/    /'
+fi
+echo "    (all of it: ${LOG}).  The plugin stays installed; -u removes it."
+exit 1

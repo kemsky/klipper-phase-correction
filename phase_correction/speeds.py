@@ -1,5 +1,4 @@
-# Default measuring speeds (no numpy: also used by the status object that
-# the web panels read to prefill their speed choice).
+# Default measuring speeds (no numpy).
 #
 # The defaults are electrical frequencies; times the motor's electrical
 # period (0.8 mm for a 1.8 deg motor with rotation_distance 40) they give
@@ -29,11 +28,7 @@ def default_speeds(period_mm, fe):
 
 
 # Measured durations (black2, 300 mm bed) for the time estimates of the
-# commands and the panels: one calibration speed (both directions, probes
-# and refine runs included), one verification or MSLUT cruise.
+# commands: one calibration speed (both directions, probes
+# and refine runs included), one verification cruise.
 CAL_SEC_PER_SPEED = 30.0   # 5. 12. 2026, settle + ping-pong: 705 s / 24 speeds
-# SPLIT=1, per speed of a pair: 9. 12. 2026 Phoenix MINI (IDEX, AWD
-# pairs): 11 speeds in 11.7-12.1 min, 13 speeds in 14.3-17.3 min
-SPLIT_SEC_PER_SPEED = 65.0
 VER_SEC_PER_RUN = 2.1     # 5. 12. 2026: 802 s / 384 runs
-LUT_SEC_PER_RUN = 4.0

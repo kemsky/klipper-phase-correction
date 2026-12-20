@@ -17,9 +17,7 @@ except ImportError:
     np = None
 
 if np is not None:
-    (_, _, _, _, _, _, _, measure, _, models, calibrate) = load(
-        "accel", "groups", "mslut", "actuators", "raw", "speeds", "plots",
-        "measure", "metrics", "models", "calibrate")
+    models, calibrate = load("models", "calibrate")
 
 V, H, PERIOD = 30.0, 2, 0.8
 
@@ -134,7 +132,6 @@ class NoShortRetryAfterLongProbe(unittest.TestCase):
     def test_not_retried(self):
         cal = calibrate.Calibration.__new__(calibrate.Calibration)
         cal.info = lambda *a: None
-        cal.prior = {}
         h = 1
         d = z_of(8.0) / (H * H)
         first = {h: {"d": d, "G": 0j, "c": 0j, "ok": False,
@@ -167,58 +164,11 @@ class H4Cap(unittest.TestCase):
     """models.CAP[4] = 0.06 (0.045 until 0.15.1).  Issue #39, Y H4 at
     10 mm/s on 0.9 deg motors (period 0.4 mm): d and G of the report give
     0.0473 rad for 8.56 um, rejected as "correction too large" before any
-    run measured it.  WARM=1 path: one run, c = -d / G, the same gate."""
-    D, G = -3292.33 - 763.46j, -70234.6 - 12776.8j
-
-    class M4:
-        name, period = "stepper_y", 0.4
-
-        def measurable(self, h, v):
-            return True
-
-    def point(self, G, after):
-        cal = calibrate.Calibration.__new__(calibrate.Calibration)
-        cal.hs = [4]
-        gen = cal.point_warm(self.M4(), 10.0, 1, 0.0, {4: G})
-        asked = [gen.send(None)]
-        try:
-            asked.append(gen.send(({4: self.D}, 45.8)))
-            while True:
-                asked.append(gen.send(({4: self.D * after}, 45.8)))
-        except StopIteration as e:
-            return e.value[4], asked
+    run measured it."""
 
     def test_cap(self):
         self.assertEqual(calibrate.CAP[4], 0.06)
         self.assertIs(calibrate.CAP, models.CAP)
-
-    def test_issue39_point_is_measured_and_kept(self):
-        r, asked = self.point(self.G, 0.02)
-        self.assertAlmostEqual(abs(r["c"]), 0.0473, places=4)
-        self.assertGreater(abs(r["c"]), 0.045)
-        self.assertTrue(r["ok"], r["why"])
-        # the fitted correction was run
-        self.assertEqual(asked[1][2], "check")
-        self.assertAlmostEqual(abs(asked[1][0][4]), 0.0473, places=4)
-
-    def test_a_fit_that_does_not_help_is_still_dropped(self):
-        # what the cap no longer decides the measurement does: the
-        # vibration stays (8.6 um: more than 3 um and half of it left)
-        r, _ = self.point(self.G, 0.97)
-        self.assertFalse(r["ok"])
-        self.assertEqual(r["why"], "little improvement")
-        r, _ = self.point(self.G, 1.02)
-        self.assertEqual(r["why"], "no improvement")
-
-    def test_outliers_stay_rejected(self):
-        # 0.0601 (the smallest of the corpus above the cap), 0.087, 0.13
-        # and 0.30 rad: not run with the correction at all
-        for mag in (0.0601, 0.087, 0.13, 0.30):
-            r, asked = self.point(self.G * 0.0473 / mag, 0.02)
-            self.assertAlmostEqual(abs(r["c"]), mag, places=3)
-            self.assertEqual((r["ok"], r["why"]),
-                             (False, "correction too large"))
-            self.assertEqual(asked[1][0], {4: 0j})
 
 
 if __name__ == "__main__":

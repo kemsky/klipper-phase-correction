@@ -192,7 +192,8 @@ class TestStuck(unittest.TestCase):
         for pos in self.HOMING:
             stop_at(st, pos)
         self.assertIn("version 0x30", st.stuck)
-        self.assertIn("cs_pin", st.stuck)
+        # the K1's drivers are on UART: the text names uart_pin
+        self.assertIn("uart_pin", st.stuck)
         self.assertNotIn("reads do not come back", st.stuck)
 
     def test_no_ioin_plain_text(self):

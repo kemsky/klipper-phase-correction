@@ -6,11 +6,6 @@
 #   h1+h2        the loaded tables restricted to these harmonics (ablation)
 #   zero         a negligible (1e-5 rad) correction: only the wrapper and its
 #                finer step compression, no correction (compression check)
-#   file:NAME    tables of another profile file (e.g. from REFIT OUT=)
-#   lut:h4=E[+h8=E]  correction off, the driver's microstep table is
-#                Klipper's default table plus a static angle offset E rad
-#                (sine phase) - the MSLUT experiment; the original table
-#                (default or custom) is restored afterwards
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
@@ -19,11 +14,8 @@ import random
 
 import numpy as np
 
-from . import groups
 from . import profiles
-from . import mslut
 from . import metrics
-from .actuators import LutActuator, capabilities
 from .measure import (
     FMAX_FRACTION,
     Runner,
@@ -38,7 +30,7 @@ BAND_HZ = (20.0, 1400.0)   # "all vibration": accelerometer band
 MAX_ARMS = 5
 # SWEEP=1: every 2.5 Hz of electrical frequency from 20 to 150 Hz (16..120
 # mm/s in 2 mm/s steps for a 0.8 mm period), one repeat: the residual
-# between the calibration speeds (docs/calibration.md, fine sweep)
+# between the calibration speeds
 SWEEP_FE = (20.0, 150.0, 2.5)
 SWEEP_MAX = 200           # speeds
 SWEEP_TOP = 3             # largest residuals listed per motor
@@ -70,28 +62,15 @@ ZERO_MAG = 1e-5        # rad, "zero" arm: wrapper attached, no correction
 
 
 def arm_name(text):
-    """An ARMS entry: lower case, except the file name of file:NAME (a
-    case-sensitive file system; REFIT suggests file:<its OUT= name>)."""
-    a = text.strip()
-    if a[:5].lower() == "file:":
-        return "file:" + a[5:].strip()
-    return a.lower()
+    """An ARMS entry, lower case."""
+    return text.strip().lower()
 
 class Verification(Runner):
-    MIN_REPEATS = 2          # on/off pairs per point (TRIM: 1)
+    MIN_REPEATS = 2          # on/off pairs per point
 
     def __init__(self, pc, gcmd):
         Runner.__init__(self, pc, gcmd)
-        # MOVES=1: verify X and Y moves (all motors that turn with them)
-        # instead of each motor alone - for machines where no motor turns
-        # alone (four-motor hybrid CoreXY, IDEX with CARRIAGES=COPY)
-        self.by_moves = bool(gcmd.get_int("MOVES", 0, minval=0, maxval=1))
-        self.moves = {}
-        if self.by_moves:
-            self.isolate = False
         self.sweep = self.parse_sweep(gcmd)
-        if self.by_moves and self.sweep:
-            raise gcmd.error("MOVES=1 and SWEEP= cannot be combined")
         self.given_speeds = None if self.sweep else parse_speeds(
             gcmd, "SPEEDS", self.cfg["verify_speeds"])
         self.repeats = gcmd.get_int("REPEATS", 1 if self.sweep else 3,
@@ -103,13 +82,6 @@ class Verification(Runner):
         if len(self.arms) < 2 or len(set(self.arms)) != len(self.arms) \
                 or len(self.arms) > MAX_ARMS:
             raise gcmd.error("ARMS: 2..%d distinct arms" % MAX_ARMS)
-        self.luts = {}     # arm -> {h: eps} for "lut:" arms
-        for arm in self.arms:
-            if arm.startswith("lut:"):
-                self.luts[arm] = self.parse_lut(arm, gcmd)
-        if self.luts and self.by_moves:
-            raise gcmd.error("MOVES=1 and ARMS lut: cannot be combined")
-        self.lut_act = None
 
     @staticmethod
     def parse_sweep(gcmd):
@@ -140,105 +112,22 @@ class Verification(Runner):
         n = int((hi - lo) / step + 1e-9) + 1
         return [round(lo + i * step, 2) for i in range(n)]
 
-    @staticmethod
-    def parse_lut(arm, gcmd):
-        eps = {}
-        try:
-            for part in arm[4:].split("+"):
-                k, v = part.split("=")
-                eps[int(k.strip().lower().lstrip("h"))] = float(v)
-        except ValueError:
-            raise gcmd.error("ARMS %s: use lut:h4=0.008[+h8=-0.002]" % arm)
-        for h, e in eps.items():
-            if h not in mslut.LUT_HARMONICS:
-                raise gcmd.error("ARMS %s: the driver table can only carry "
-                                 "H4/H8" % arm)
-            if not abs(e) <= mslut.LUT_MAX:
-                raise gcmd.error("ARMS %s: |offset| <= %g rad"
-                                 % (arm, mslut.LUT_MAX))
-        return eps
-
-    def motor_hs(self, name):
-        """The harmonics corrected on a measured motor (its group's
-        harmonics_<leader>, else the configured ones; MOVES=1: on any
-        motor of the move), in the configured order.  "Motor vibration"
-        counts these; every configured harmonic is still measured."""
-        pc = self.pc
-        own = getattr(pc, "harmonics_of", None)
-        if own is None:
-            return list(pc.harmonics)
-        m = getattr(self, "motors", {}).get(name)
-        members = getattr(m, "members", None) or [name]
-        mine = set(h for mb in members for h in own(mb))
-        return [h for h in pc.harmonics if h in mine]
-
     def knots_of(self, name):
-        """Calibration speeds of a measured motor's tables; MOVES=1 (the
-        key is a move, not a stepper): of every motor turning in it."""
-        store = self.pc.store
-        names = [name] if name in store.tables else [
-            mb for mb in getattr(self.motors.get(name), "members", ())
-            if mb in store.tables]
-        return sorted(set(k for n in names
-                          for k in table_knots(store.tables[n])))
-
-    def joint_alone(self, data, name):
-        """Why a profile file's tables of 'name' cannot be an arm: they
-        come from a JOINT=1 calibration and a list per motor is
-        configured (the two do not mix), or a motor of that calibration
-        is not verified along - the arm would install this motor's share
-        alone.  None: fine."""
-        pc = self.pc
-        entries = data["steppers"]
-        src = profiles.is_joint(entries.get(name))
-        if src is None:
-            return None
-        if getattr(pc, "harmonics_cfg", None):
-            return "%s: %s" % (name, pc.JOINT_MIX)
-        alone = [o for o in pc.names if o not in self.names
-                 and profiles.is_joint(entries.get(o)) == src]
-        if alone:
-            return ("%s was calibrated together with %s (JOINT=1): the "
-                    "arm would install its tables without theirs - verify "
-                    "them together (STEPPER= left out)" % (
-                        name, ", ".join(alone)))
-        return None
-
-    def file_angle(self, parsed, name):
-        """Why a profile's tables of a group member do not fit the angle
-        between the motors now, None if they do (or it is unknown).  Only
-        the frames "leader" and "joint" depend on it."""
-        g = parsed[name].get("group") or {}
-        lead = g.get("leader")
-        if g.get("frame") not in ("leader", "joint") or name == lead:
-            return None
-        if lead not in self.pc.steppers:
-            return ("it was calibrated together with %s, which is not in "
-                    "steppers" % lead)
-        then = g.get("offset")
-        now = self.pc.group_offset(lead, name, g.get("rel", 1))
-        if now is None or not isinstance(then, (int, float)):
-            return None
-        ch = groups.offset_change(now, then)
-        if ch <= groups.OFFSET_TOL:
-            return None
-        return ("the angle offset to %s is %.3f rad away from the one of "
-                "that calibration, its tables do not fit" % (lead, ch))
+        """Calibration speeds of the measured motor's tables."""
+        return table_knots(self.pc.store.tables[name])
 
     def arm_tables(self, arm, name):
         """Tables {d: {h: [...]}} of an arm for one stepper, None = off."""
         pc = self.pc
-        if arm == "off" or arm.startswith("lut:"):
+        if arm == "off":
             return None
         cur = pc.store.tables[name]
         if arm == "on":
             return {d: {h: list(cur[d][h]) for h in pc.harmonics}
                     for d in (0, 1)}
         if arm == "zero":
-            # the motor's own harmonics; the others have no table
-            own = getattr(pc, "harmonics_of", lambda n: pc.harmonics)(name)
-            return {d: {h: ([(0.0, ZERO_MAG, 0.0)] if h in own else [])
-                        for h in pc.harmonics} for d in (0, 1)}
+            return {d: {h: [(0.0, ZERO_MAG, 0.0)] for h in pc.harmonics}
+                    for d in (0, 1)}
         if arm.startswith("h"):
             try:
                 keep = set(int(x.lstrip("h")) for x in arm.split("+"))
@@ -247,54 +136,14 @@ class Verification(Runner):
             if not keep <= set(pc.harmonics):
                 raise self.gcmd.error("ARMS %s: harmonics must be in %s"
                                       % (arm, pc.harmonics))
-            # one rule for h4 and h1+h4: a harmonic a selected motor does
-            # not have (harmonics_<stepper>) is refused, before any stroke
-            own = getattr(pc, "harmonics_of", lambda n: pc.harmonics)(name)
-            if not keep <= set(own):
-                raise self.gcmd.error(
-                    "ARMS %s: %s has no %s (its harmonics: %s) - verify "
-                    "the motors that have it on their own (STEPPER=)" % (
-                        arm, name, ", ".join(
-                            "H%d" % h for h in sorted(keep - set(own))),
-                        ", ".join("%d" % h for h in own)))
             t = {d: {h: (list(cur[d][h]) if h in keep else [])
                      for h in pc.harmonics} for d in (0, 1)}
             if not profiles.has_tables(t):
                 raise self.gcmd.error("ARMS %s: %s has no table for these "
                                       "harmonics" % (arm, name))
             return t
-        if arm.startswith("file:"):
-            path = pc.resolve_file(arm[5:])
-            try:
-                data = profiles.read(path)
-                parsed, _ = profiles.parse(
-                    data, pc.names, pc.harmonics,
-                    getattr(pc, "motor_harmonics", None))
-            except profiles.ProfileError as e:
-                raise self.gcmd.error("ARMS %s: %s" % (arm, e))
-            why = self.joint_alone(data, name)
-            if why:
-                raise self.gcmd.error("ARMS %s: %s" % (arm, why))
-            t = parsed[name]["tables"]
-            if not profiles.has_tables(t):
-                raise self.gcmd.error("ARMS %s: no tables for %s"
-                                      % (arm, name))
-            fp = parsed[name]["fingerprint"]
-            diff = profiles.fingerprint_diff(
-                fp, pc.steppers[name].fingerprint()) if fp else \
-                ["no fingerprint"]
-            if diff and not self.gcmd.get_int("FORCE", 0):
-                raise self.gcmd.error(
-                    "ARMS %s: %s was calibrated on another driver setup "
-                    "(%s); FORCE=1 to verify it anyway"
-                    % (arm, name, ", ".join(diff)))
-            why = self.file_angle(parsed, name)
-            if why and not self.gcmd.get_int("FORCE", 0):
-                raise self.gcmd.error("ARMS %s: %s: %s; FORCE=1 to verify "
-                                      "it anyway" % (arm, name, why))
-            return t
-        raise self.gcmd.error("ARMS: unknown arm %r (off, on, h1+h2, zero, "
-                              "file:NAME, lut:h4=E)" % arm)
+        raise self.gcmd.error("ARMS: unknown arm %r (off, on, h1+h2, zero)"
+                              " % arm)")
 
     @staticmethod
     def disp_spectrum(cap, idx):
@@ -334,12 +183,7 @@ class Verification(Runner):
         """Switch every verified stepper to an arm at a flushed standstill
         (the enable switch is global, so all of them follow the same arm)."""
         pc = self.pc
-        if self.lut_act is not None:
-            eps = self.luts.get(arm, {})
-            pc.idle()
-            for n in self.names:
-                self.lut_act.apply_offset(n, eps)
-        if arm == "off" or arm.startswith("lut:"):
+        if arm == "off":
             if pc.enabled:
                 pc.set_enabled(False)
             return
@@ -348,10 +192,6 @@ class Verification(Runner):
             self.base_prov = {n: pc.store.provenance[n] for n in self.names}
         for n in self.names:
             prov = self.base_prov[n]
-            if arm.startswith("file:"):
-                # as calibrated: the TRIM gain belongs to the tables in
-                # use (tables.trim_key), not to another calibration's
-                prov = dict(prov or {}, calibrated=arm, source=arm)
             pc.store.replace(n, arm_tabs[(arm, n)], prov)
         if not pc.enabled:
             pc.set_enabled(True)
@@ -486,33 +326,10 @@ class Verification(Runner):
 
     def run(self):
         self.check_ready()
-        if self.by_moves:
-            self.use_moves()
         plans, arm_tabs = self.prepare()
         rows, spec = self.measure_arms(plans, arm_tabs)
         self.check_stop()
         self.finish(plans, rows, spec)
-
-    def use_moves(self):
-        """MOVES=1: the X and Y moves of a joint calibration replace the
-        motors (keys "move X", "move Y"); each is measured against its
-        reference motor's angle, every turning motor with its own tables."""
-        from .joint_calibrate import plan_moves
-        tests = plan_moves(self, {"axes"}, 1, list(self.pc.harmonics))
-        motors = {}
-        for t in tests:
-            m = t["m"]
-            key = "move " + t["name"]
-            m.center = t["center"]
-            m.members = [s for s, _ in t["turning"]]
-            m.label = "%s (%s)" % (key, ", ".join(
-                "%s%s" % (s, "" if sense > 0 else " reversed")
-                for s, sense in t["turning"]))
-            motors[key] = m
-            self.moves[key] = [[s, sense] for s, sense in t["turning"]]
-            self.info("verify %s" % m.label)
-        self.motors = motors
-        self.leaders = list(motors)
 
     def prepare(self):
         """Checks and plan: ({stepper: [(speed, delta)]}, {(arm, stepper):
@@ -528,7 +345,7 @@ class Verification(Runner):
                 raise self.gcmd.error(
                     "%s: profile does not match the driver setup (%s) - "
                     "recalibrate or PHASE_CORRECTION_ENABLE FORCE=1 first"
-                    % (n, pc.group_problem_text(n)))
+                    % (n, pc.problem_text()))
             if pc.steppers[n].reference() is None:
                 raise self.gcmd.error("%s: no valid electrical angle" % n)
         arm_tabs = {(a, n): self.arm_tables(a, n)
@@ -539,21 +356,6 @@ class Verification(Runner):
                     profiles.check_limits(t, pc.harmonics, "%s %s" % (a, n))
                 except profiles.ProfileError as e:
                     raise self.gcmd.error(str(e))
-        if self.luts:
-            if any(len(g) > 1 for g in self.groups):
-                raise self.gcmd.error("ARMS lut: not supported with motor "
-                                      "groups yet")
-            for n in self.names:
-                why = capabilities(pc.steppers[n]).get("lut_static")
-                if why is not True:
-                    raise self.gcmd.error("ARMS lut: %s: %s" % (n, why))
-            self.lut_act = LutActuator(pc, self.names)
-            for n in self.names:
-                for arm, eps in self.luts.items():
-                    try:
-                        mslut.table(eps)
-                    except ValueError as e:
-                        raise self.gcmd.error("ARMS %s: %s" % (arm, e))
         plans = {n: self.speeds_for(
             self.motors[n], self.sweep_speeds(self.motors[n])
             if self.sweep else self.given_speeds, VER_FE)
@@ -581,11 +383,9 @@ class Verification(Runner):
             self.begin()
             for name in self.leaders:
                 m = self.motors[name]
-                self.enter(m)
-                # every configured harmonic is measured; the motor's own
-                # (harmonics_<stepper>) are what "motor vibration" counts
+                # every configured harmonic is measured; together they
+                # are "motor vibration"
                 hs = list(pc.harmonics)
-                mine = self.motor_hs(name)
                 for rep in range(self.repeats):
                     # speeds and arms in random order; within an arm the
                     # + and - stroke back to back (each stroke starts where
@@ -609,8 +409,7 @@ class Verification(Runner):
                                 "arm": arm, "rep": rep})
                             # the axes check needs a motor alone
                             z, nz, idx = self.lockin(
-                                m, cap, v, hs,
-                                axes=arm == "off" and not self.by_moves)
+                                m, cap, v, hs, axes=arm == "off")
                             dh = {h: (displacement_um(z[h], h, v, m.period)
                                       if m.measurable(h, v) else 0.0)
                                   for h in hs}
@@ -624,15 +423,14 @@ class Verification(Runner):
                                 "noise_h": {h: round(displacement_um(
                                     nz, h, v, m.period), 4)
                                     for h in hs if m.measurable(h, v)},
-                                # complex lock-in (acceleration, leader's
+                                # complex lock-in (acceleration, the motor's
                                 # angle): tells a changed motor error from
                                 # a changed mechanical response afterwards
                                 "z_h": {h: [round(z[h].real, 6),
                                             round(z[h].imag, 6)]
                                         for h in hs if m.measurable(h, v)},
                                 "disp_harm": math.sqrt(sum(
-                                    x * x for h, x in dh.items()
-                                    if h in mine)),
+                                    x * x for x in dh.values())),
                                 "disp_band": self.band_disp_um(f, disp),
                                 "band_hz": [BAND_HZ[0], round(min(
                                     BAND_HZ[1], cap.fs * FMAX_FRACTION), 1)],
@@ -645,12 +443,6 @@ class Verification(Runner):
                                 "cs_actual": cap.cs_scale,
                                 # [stealth reads, reads] in the cruise
                                 "stealth": getattr(cap, "stealth", None)}
-                            if len(mine) < len(hs):
-                                # with the harmonics this motor leaves
-                                # uncorrected: the same yardstick as a
-                                # motor (or a config) that corrects them
-                                row["disp_harm_all"] = math.sqrt(sum(
-                                    x * x for x in dh.values()))
                             rows.append(row)
                             sums, cnt = spec.setdefault(
                                 (name, v, arm),
@@ -667,26 +459,10 @@ class Verification(Runner):
                                 "band": round(row["disp_band"], 3)})
                     self.info("%s repeat %d/%d done" % (m.label, rep + 1,
                                                         self.repeats))
-                if self.lut_act is not None:
-                    # the original table, live before the printer is used
-                    pc.idle()
-                    for n in m.members:
-                        if n in self.names:
-                            self.lut_act.restore(n)
-                    self.reseed_restored(m)
             ok = True
         finally:
             def restore():
                 for n in self.names:
-                    if self.lut_act is not None:
-                        try:
-                            self.lut_act.restore(n)
-                        except Exception:
-                            logging.exception("phase_correction: restore "
-                                              "MSLUT %s", n)
-                            pc.fatal("could not restore the microstep table "
-                                     "of %s after verification - restart "
-                                     "Klipper" % n)
                     try:
                         pc.store.restore({n: saved[n]})
                     except Exception:
@@ -751,12 +527,6 @@ class Verification(Runner):
                 res = {metric: self.compare(srows, name, speeds, metric,
                                             ref, arm)
                        for metric in ("disp_harm", "disp_band")}
-                mine = self.motor_hs(name)
-                left = [h for h in pc.harmonics if h not in mine]
-                if left and all("disp_harm_all" in r for r in srows
-                                if r["stepper"] == name):
-                    res["disp_harm_all"] = self.compare(
-                        srows, name, speeds, "disp_harm_all", ref, arm)
                 by_arm.setdefault(arm, {})[name] = res
                 head = "%s: %s" % (self.motors[name].label,
                                    "" if arms == ["off", "on"]
@@ -773,22 +543,6 @@ class Verification(Runner):
                            pct(bst["change"]), w["speed"],
                            pct(res["disp_harm"]["overall"]),
                            pct(tb["change"])))
-                    ta = res.get("disp_harm_all", {}).get("total")
-                    if ta and ta["change"] is not None:
-                        # not hidden: a list without a harmonic must not
-                        # look better only because it counts less
-                        lines.append(
-                            "  counts %s (this motor's harmonics); with %s, "
-                            "not corrected on it: %s (%.2f -> %.2f um)" % (
-                                ", ".join("H%d" % h for h in mine),
-                                ", ".join("H%d" % h for h in left),
-                                pct(ta["change"]), ta["off_um"],
-                                ta["on_um"]))
-                    if arms == ["off", "on"]:
-                        pc.prompt_lines.append(
-                            "%s: motor vibration %s, all vibration %s"
-                            % (self.motors[name].label, pct(th["change"]),
-                               pct(tb["change"])))
                 else:
                     lines.append("%sno valid pairs" % head)
                 for c in ([] if self.sweep else res["disp_harm"]["cells"]):
@@ -803,7 +557,6 @@ class Verification(Runner):
         cal_range, outside = {}, {}
         for name in self.leaders:
             if not self.sweep:
-                # MOVES=1: "move X" is no stepper of the table store
                 k = self.knots_of(name)
                 rng = (k[0], k[-1]) if k else None
                 if rng:
@@ -824,7 +577,7 @@ class Verification(Runner):
         unread = {}
         for name in self.leaders:
             speeds = [v for v, _ in plans[name]]
-            u = unreadable(srows, name, speeds, self.motor_hs(name), ref)
+            u = unreadable(srows, name, speeds, list(pc.harmonics), ref)
             if not u:
                 continue
             unread[name] = u
@@ -842,7 +595,7 @@ class Verification(Runner):
             speeds = [v for v, _ in plans[name]]
             for arm in arms[1:]:
                 w = worse_harmonics(srows, name, speeds,
-                                    self.motor_hs(name), ref, arm)
+                                    list(pc.harmonics), ref, arm)
                 if not w:
                     continue
                 worse.setdefault(arm, {})[name] = w
@@ -854,8 +607,8 @@ class Verification(Runner):
                        "calibrate these speeds" % cal_range[name]
                        if far and all(c["speed"] in far for c in w) else
                        "- the motor's error changed since the calibration "
-                       "(after a restart or homing on some printers; "
-                       "docs/troubleshooting.md). Check again after a "
+                       "(after a restart or homing on some printers). "
+                       "Check again after a "
                        "restart, then recalibrate this motor")
                 lines.append(
                     "WARNING %s: the correction (%s) makes %s worse than %s "
@@ -869,16 +622,11 @@ class Verification(Runner):
                             " and %d more speeds" % (len(cs) - 4)
                             if len(cs) > 4 else "")
                         for h, cs in sorted(byh.items())), ref, why))
-                pc.prompt_lines.append(
-                    "WARNING %s: the correction makes %s worse at some "
-                    "speeds - see the console" % (
-                        self.motors[name].label,
-                        ", ".join("H%d" % h for h in sorted(byh))))
         sweep = {}
         if self.sweep:
             for name in self.leaders:
                 speeds = [v for v, _ in plans[name]]
-                cur = sweep_curves(rows, name, speeds, self.motor_hs(name),
+                cur = sweep_curves(rows, name, speeds, list(pc.harmonics),
                                    arms)
                 cur["knots"] = self.knots_of(name)
                 sweep[name] = cur
@@ -912,13 +660,9 @@ class Verification(Runner):
                     "printing, the link guard coarsens the compression "
                     "there instead of a 'Timer too close' shutdown, which "
                     "keeps less of the correction at those speeds; "
-                    "docs/hardware.md (link budget)"
+                    "README, Link budget"
                     % (mcu_name, lk["kind"], lk["warn_from"],
                        100 * LINK_WARN))
-                pc.prompt_lines.append(
-                    "WARNING: the step data to MCU '%s' gets close to what "
-                    "its %s link carries from about %g mm/s - see the console"
-                    % (mcu_name, lk["kind"], lk["warn_from"]))
         spectra = {}
         for name in self.leaders:
             speeds = [v for v, _ in plans[name]]
@@ -938,15 +682,6 @@ class Verification(Runner):
         try:
             path = self.write_json("verify", {
                 "rows": rows, "spectra": spectra,
-                "groups": {n: self.motors[n].members for n in self.leaders
-                           if len(self.motors[n].members) > 1},
-                "where": {n: self.motors[n].where() for n in self.leaders
-                          if self.motors[n].where()},
-                "moves": self.moves or None,
-                # per measured motor: the harmonics "disp_harm" counts
-                # (harmonics_<stepper>; rows: "disp_harm_all" with the rest)
-                "motor_harmonics": {n: self.motor_hs(n)
-                                    for n in self.leaders},
                 "repeats": self.repeats, "arms": arms, "reference": ref,
                 "sweep": sweep or None,
                 "worse": worse or None,
@@ -954,7 +689,7 @@ class Verification(Runner):
                 "disturbed": dist_out or None,
                 "link": link or None,
                 "by_arm": by_arm})
-            lines.append("report %s (+ .png)" % path)
+            lines.append("report %s" % path)
         except self.printer.command_error as e:
             lines.append("report NOT WRITTEN (%s)" % e)
         for note in (self.current_note(), self.mode_note(),

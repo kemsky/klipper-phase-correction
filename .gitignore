@@ -4,5 +4,5 @@ phase_correction/phase_sk*.so
 phase_correction/phase_sk*.tmp
 ._*
 .DS_Store
-relay/.wrangler/
-relay/node_modules/
+phase_correction/.started
+.idea

@@ -20,9 +20,7 @@ except ImportError:
     np = None
 
 if np is not None:
-    (_, _, _, _, _, _, _, measure) = load(
-        "accel", "groups", "mslut", "actuators", "raw", "speeds", "plots",
-        "measure")
+    measure = load("measure")
 
 MOD = types.ModuleType("fake_toolhead_for_kin_limits")
 sys.modules[MOD.__name__] = MOD

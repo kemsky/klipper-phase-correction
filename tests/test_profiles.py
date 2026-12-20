@@ -236,9 +236,9 @@ class TablesId(unittest.TestCase):
                             profiles.tables_id(self.T, [1, 2]))
 
 
-    def test_profile_id_with_harmonics_left_out(self):
+    def test_id_with_harmonics_left_out(self):
         # a profile made with H8, loaded with harmonics 1, 2, 4: the id of
-        # the tables in use changes, the profile id keeps the old one
+        # the tables in use changes
         t = {d: {1: [(20.0, 0.01, 0.5)], 2: [], 4: [],
                  8: [(20.0, 0.001, 0.2)]} for d in (0, 1)}
         data = profiles.build(["stepper_x", "stepper_y"], [1, 2, 4, 8],
@@ -250,19 +250,11 @@ class TablesId(unittest.TestCase):
                                    [1, 2, 4])
         self.assertNotEqual(profiles.tables_id(parsed["stepper_x"]["tables"],
                                                [1, 2, 4]), old)
-        ids = profiles.profile_tables_ids(data, ["stepper_x", "stepper_y"],
-                                          [1, 2, 4])
-        self.assertEqual(ids, {"stepper_x": old})
-        # nothing left out, or the left-out harmonic empty: no alias
-        self.assertEqual(profiles.profile_tables_ids(
-            data, ["stepper_x"], [1, 2, 4, 8]), {})
-        t[0][8] = t[1][8] = []
-        data2 = profiles.build(["stepper_x"], [1, 2, 4, 8],
-                               {"stepper_x": t}, {})
-        self.assertEqual(profiles.profile_tables_ids(
-            data2, ["stepper_x"], [1, 2, 4]), {})
-        self.assertEqual(profiles.profile_tables_ids({}, ["stepper_x"],
-                                                     [1, 2, 4]), {})
+        # nothing left out: the id of the profile's tables
+        parsed, _ = profiles.parse(data, ["stepper_x", "stepper_y"],
+                                   [1, 2, 4, 8])
+        self.assertEqual(profiles.tables_id(parsed["stepper_x"]["tables"],
+                                            [1, 2, 4, 8]), old)
 
 class SpeedSlope(unittest.TestCase):
     def tabs(self, pts):
@@ -292,56 +284,6 @@ class SpeedSlope(unittest.TestCase):
             [(20.0, 0.01, 0.0), (30.0, 0.02, 1.0), (60.0, 0.02, 1.0)]),
             (0.01 + 0.02 * 1.0) / 10.0)
         self.assertEqual(profiles.speed_slope([(20.0, 0.01, 0.0)]), 0.0)
-
-
-class ZeroLowEnd(unittest.TestCase):
-    def test_old_ramp_found(self):
-        # a 0.12 table (a tester, 3. 12.): H1/H2 zero at 20, first value at 30
-        old = [(20.0, 0.0, 1.0), (30.0, 0.015, 1.0), (40.0, 0.02, 1.1)]
-        t = {0: {1: old, 2: old, 4: old}, 1: {1: [], 2: old[1:], 4: old}}
-        self.assertEqual(profiles.zero_low_end(t, [1, 2, 4]),
-                         [(1, 30.0), (2, 30.0)])
-        # H4 ramps in from zero by design; H1 left out of the config
-        self.assertEqual(profiles.zero_low_end(t, [2, 4]), [(2, 30.0)])
-
-    def test_held_and_tapered_tables_pass(self):
-        held = [(20.0, 0.015, 1.0), (40.0, 0.02, 1.1), (46.0, 0.0, 1.1)]
-        t = {0: {1: held, 2: [(20.0, 0.0, 0.0)]}, 1: {1: held, 2: []}}
-        self.assertEqual(profiles.zero_low_end(t, [1, 2]), [])
-
-
-class KeepLeftOut(unittest.TestCase):
-    def test_save_keeps_h8_of_unchanged_motors(self):
-        t8 = {d: {1: [(20.0, 0.01, 0.5)], 2: [], 4: [],
-                  8: [(20.0, 0.001, 0.2)]} for d in (0, 1)}
-        loaded = profiles.build(["stepper_x", "stepper_y"], [1, 2, 4, 8],
-                                {"stepper_x": t8, "stepper_y": t8}, {})
-        names = ["stepper_x", "stepper_y"]
-        unchanged = profiles.profile_tables_ids(loaded, names, [1, 2, 4])
-        self.assertEqual(sorted(unchanged), names)
-        # stepper_y recalibrated meanwhile: only stepper_x keeps its H8
-        del unchanged["stepper_y"]
-        parsed, _ = profiles.parse(loaded, names, [1, 2, 4])
-        new = profiles.build(names, [1, 2, 4], {
-            "stepper_x": parsed["stepper_x"]["tables"],
-            "stepper_y": profiles.empty_tables([1, 2, 4])}, {})
-        profiles.keep_left_out(new, loaded, unchanged)
-        self.assertEqual(new["harmonics"], [1, 2, 4, 8])
-        self.assertEqual(new["steppers"]["stepper_x"]["tables"]["pos"]["8"],
-                         [[20.0, 0.001, 0.2]])
-        self.assertNotIn("8", new["steppers"]["stepper_y"]["tables"]["pos"])
-        # read back with the config's harmonics: the same tables in use and
-        # the same profile identity as before the save
-        again = profiles.profile_tables_ids(new, names, [1, 2, 4])
-        self.assertEqual(again, {"stepper_x": profiles.tables_id(
-            t8, [1, 2, 4, 8])})
-
-    def test_nothing_to_keep(self):
-        data = profiles.build(["stepper_x"], [1, 2, 4],
-                              {"stepper_x": profiles.empty_tables([1, 2, 4])},
-                              {})
-        self.assertIs(profiles.keep_left_out(data, None, {}), data)
-        self.assertEqual(data["harmonics"], [1, 2, 4])
 
 
 class Previous(unittest.TestCase):

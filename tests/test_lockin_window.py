@@ -18,9 +18,7 @@ except ImportError:
     np = None
 
 if np is not None:
-    (_, _, _, _, _, _, _, measure) = load(
-        "accel", "groups", "mslut", "actuators", "raw", "speeds", "plots",
-        "measure")
+    measure = load("measure")
 
 
 @unittest.skipIf(np is None, "numpy needed")
@@ -99,28 +97,7 @@ class StepHistory(unittest.TestCase):
 
 @unittest.skipIf(np is None, "numpy needed")
 class AccelIntegrity(unittest.TestCase):
-    """Kalico review: a non-critical accelerometer MCU that drops out, and
-    lost samples."""
-
-    def test_accel_mcu(self):
-        class Mcu:
-            is_non_critical = True
-            non_critical_disconnected = False
-
-            def get_name(self):
-                return "toolboard"
-
-        class Chip:
-            pass
-        chip = Chip()
-        self.assertIsNone(measure.accel_mcu(chip))      # Klipper: none
-        chip.mcu = Mcu()
-        self.assertIs(measure.accel_mcu(chip), chip.mcu)
-        self.assertFalse(measure.mcu_down(chip.mcu))
-        chip.mcu._reconnecting = True
-        self.assertTrue(measure.mcu_down(chip.mcu))
-        chip.mcu.is_non_critical = False
-        self.assertIsNone(measure.accel_mcu(chip))
+    """Kalico review: lost samples."""
 
     def test_sample_gap(self):
         t = np.arange(0.0, 1.0, 1 / 3200.0)

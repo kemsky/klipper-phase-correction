@@ -4,7 +4,8 @@
 # Motion planning is generic (like Klippain Shake&Tune): the bed centre comes
 # from [resonance_tester] probe_points or the axis limits, the move length is
 # fitted into the bed, the motor direction is solved from the kinematics and
-# the accelerometer is chosen per axis from [resonance_tester].
+# the accelerometer is chosen per axis from [resonance_tester].  Every
+# configured motor is measured on its own (one motor per axis, as on the K1).
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import json
@@ -16,10 +17,8 @@ import time
 
 import numpy as np
 
-from . import accel, groups, idex
-from .actuators import has_field
-from .plots import plot
-from .raw import RawStore
+from . import accel
+from .driver import has_field
 from .speeds import MAX_SPEEDS, default_speeds
 
 # noise floor of the lock-in: the same demodulation at orders between the
@@ -29,7 +28,6 @@ FMAX_FRACTION = 0.375  # usable accelerometer band (1200 Hz @ 3200 Hz ODR)
 FMAX_DEFAULT = 1200.0
 CRUISE_S = 1.0         # s of cruise wanted
 MIN_PERIODS = 30       # electrical periods of cruise wanted
-CROSS_PERIODS = 1.25   # move after a table write (the driver reseeds at 0)
 MIN_PERIODS_HARD = 15  # below this the speed is skipped
 MIN_CRUISE_TIME = 0.08  # s
 CRUISE_MAX = 300.0     # motor mm
@@ -143,7 +141,7 @@ def parse_speeds(gcmd, key, cfg_value, table=False):
     """Speeds from SPEEDS= or the config: finite, > 0, distinct.  table:
     they become table points (a calibration), which are stored to
     0.01 mm/s - two that round to the same one are refused.  A
-    verification, TRIM or the MSLUT calibration only measure at them."""
+    verification only measure at them."""
     raw = gcmd.get(key, None)
     if raw is None:
         vals = cfg_value
@@ -167,18 +165,6 @@ def parse_speeds(gcmd, key, cfg_value, table=False):
     if len(vals) > MAX_SPEEDS:
         raise gcmd.error("%s: at most %d speeds" % (key, MAX_SPEEDS))
     return vals
-
-
-def accel_mcu(chip):
-    """The accelerometer's MCU when it may drop out and come back (Kalico
-    is_non_critical), else None."""
-    mcu = getattr(chip, "mcu", None) or getattr(chip, "_mcu", None)
-    return mcu if getattr(mcu, "is_non_critical", False) else None
-
-
-def mcu_down(mcu):
-    return bool(getattr(mcu, "non_critical_disconnected", False)
-                or getattr(mcu, "_reconnecting", False))
 
 
 def sample_gap(t, lo, hi):
@@ -222,17 +208,11 @@ class CaptureData:
         return (pos[i1] - pos[i0]) / dt
 
 
-class NotAlone(ValueError):
-    """The motor cannot turn while the other motion motors hold (four-motor
-    hybrid CoreXY): only joint moves can measure it."""
-
-
-def motor_vector(kin, name, center, members=None):
+def motor_vector(kin, name, center):
     """Toolhead displacement (x, y, z) per 1 mm of motor 'name' with all
     other motion steppers fixed.  Generic for linear kinematics: solved
-    from the steppers' own position functions.  members: the motor group
-    that turns together (default: name and the motors of its rail).
-    ValueError if the motor cannot be measured on its own."""
+    from the steppers' own position functions.  ValueError if the motor
+    is no motion stepper or the kinematics is non-linear."""
     steppers = [s for s in kin.get_steppers() if s.get_trapq() is not None]
     c = np.asarray(center, dtype=float)
     names = []
@@ -257,41 +237,16 @@ def motor_vector(kin, name, center, members=None):
     target_row = [r for r, t in zip(rows, targets) if t]
     if not target_row:
         raise ValueError("%s is not a motion stepper" % name)
-    # the other motors of its group or rail (AWD) move with it; a motor of
-    # another rail with the same row (hybrid IDEX: b = u+y and y while u
-    # waits) must stay still, else the measurement mixes both
-    for i, r in enumerate(rows):
-        same = names[i] in (members or ()) or \
-            groups.rail_of(names[i]) == groups.rail_of(name)
-        if same and np.allclose(r, target_row[0]):
-            targets[i] = 1.0
     G = np.array(rows)
     e = np.array(targets)
     u, *_ = np.linalg.lstsq(G, e, rcond=None)
     if np.max(np.abs(G @ u - e)) > 1e-6:
-        raise NotAlone("%s cannot move on its own with this kinematics"
-                       % name)
+        raise ValueError("%s cannot move on its own with this kinematics"
+                         % name)
     if abs(u[2]) > 1e-6:
         raise ValueError("%s moves Z (CoreXZ-like); only motors moving in "
                          "the XY plane can be calibrated" % name)
     return u
-
-
-def move_vector(rows, name):
-    """Toolhead direction per motor mm for a motor that cannot turn alone
-    (joint calibration, move verification): the X or Y move in which it
-    turns the most.  rows: {stepper: (dx, dy, dz)} (groups.kin_rows).
-    ValueError if it does not turn in X or Y."""
-    row = rows.get(name)
-    best = None
-    for d in ((1.0, 0.0), (0.0, 1.0)):
-        r = row[0] * d[0] + row[1] * d[1] if row else 0.0
-        if abs(r) > 1e-9 and (best is None or abs(r) > abs(best[1])):
-            best = (d, r)
-    if best is None:
-        raise ValueError("%s does not move with X or Y" % name)
-    (dx, dy), r = best
-    return np.array([dx / r, dy / r, 0.0])
 
 
 def detrend(a):
@@ -426,17 +381,12 @@ def coolstep_possible(st):
 
 
 class Motor:
-    """Per-motor calibration geometry.  A motor group (groups.py) is
-    measured as one Motor: its leader's angle is the lock-in reference and
-    every member gets the same correction (frames: {member: (frame, rel,
-    offset)} of the members after the leader)."""
+    """Per-motor measurement geometry."""
 
-    def __init__(self, name, ps_stepper, u, chip_name, chip, members=None,
-                 frames=None):
+    def __init__(self, name, ps_stepper, u, chip_name, chip):
         self.name = name
-        self.members = list(members or [name])
-        self.frames = dict(frames or {})
-        self.label = groups.label(self.members)
+        self.label = name
+        self.members = [name]       # the motors that turn: this one
         self.st = ps_stepper
         self.u = u                       # toolhead xyz per motor mm
         self.un = float(np.linalg.norm(u))
@@ -444,24 +394,8 @@ class Motor:
         self.chip = chip
         self.period = ps_stepper.period()
         self.fs = None
-        # False: the motor cannot turn alone on this machine (four-motor
-        # hybrid CoreXY, IDEX in COPY); only joint moves measure it
-        self.isolated = True
-        # where it is measured: centre and (lo, hi) of the toolhead, and on
-        # an IDEX the carriage modes and positions (idex.py)
+        # where it is measured: centre and (lo, hi) of the toolhead
         self.center = self.limits = None
-        self.setup = self.targets = None
-        self.where_center = None      # a joint move's centre (report)
-
-    def where(self):
-        """IDEX: carriage modes and positions for the report, else None."""
-        if self.setup is None:
-            return None
-        c = self.center if self.center is not None else self.where_center
-        return {"carriages": idex.label(self.setup),
-                "positions": {k: round(v, 2) for k, v in
-                              sorted(self.targets.items())},
-                "center": [round(float(x), 2) for x in c]}
 
     def fmax(self):
         return FMAX_FRACTION * self.fs if self.fs else FMAX_DEFAULT
@@ -469,50 +403,15 @@ class Motor:
     def measurable(self, h, v):
         return h * v / self.period <= self.fmax()
 
-    def member_cs(self, member, cs):
-        """A constant correction {h: complex} of the group for one member."""
-        if member == self.name:
-            return dict(cs)
-        frame, rel, off = self.frames[member]
-        return {h: groups.member_const(c, h, frame, rel, off)
-                for h, c in cs.items()}
-
-    def member_tables(self, member, tables):
-        """Tables {d: {h: pts}} of the group for one member."""
-        if member == self.name:
-            return tables
-        frame, rel, off = self.frames[member]
-        return groups.member_tables(tables, frame, rel, off)
-
-    def group_entry(self, member):
-        """Provenance "group" of a member (None for a single motor)."""
-        if len(self.members) < 2:
-            return None
-        frame, rel, off = self.frames.get(member, ("own", 1, None))
-        return {"members": list(self.members), "leader": self.name,
-                "frame": frame, "rel": rel,
-                "offset": None if off is None else round(off, 6)}
-
 
 class Runner:
     """Shared motion + capture helpers."""
 
-    # standard calibration / verification: every motor (group) must turn
-    # alone.  A joint calibration or move verification sets it False:
-    # motors that cannot are measured in X / Y moves together with others.
-    isolate = True
-    # also during a print with ALLOW_PRINT=1 (TRIM in PRINT_START: the
-    # print's own G-code moves the head anyway)
     PRINT_OK = False
 
     def __init__(self, pc, gcmd):
         self.pc = pc
         self.gcmd = gcmd
-        # CARRIAGES=COPY (JOINT=1 / VERIFY MOVES=1 on an IDEX): every
-        # measurement with both carriages moving together
-        self.carriages = gcmd.get("CARRIAGES", "").strip().upper() or None
-        self.fixed_setup = None
-        self.rows = {}        # motor mm per toolhead mm, as measured
         self.printer = pc.printer
         self.toolhead = pc.toolhead
         self.cfg = pc.cal_cfg
@@ -523,9 +422,7 @@ class Runner:
         # "runs"): replay / analysis of the measuring method offline
         self.run_log = []
         self.names = pc.get_names(gcmd)
-        # motor groups among them: one measurement per group, by its leader
-        self.groups = [list(g) for g in pc.groups if g[0] in self.names]
-        self.leaders = [g[0] for g in self.groups]
+        self.leaders = list(self.names)     # every motor on its own
         self.session = time.strftime("%Y%m%d-%H%M%S")
         self.max_speed = gcmd.get_float("MAX_SPEED", self.cfg["max_speed"],
                                         above=10.0)
@@ -540,10 +437,6 @@ class Runner:
         self.axes = {}
         # accelerometer -> samples/s seen before the measurement
         self.accel_rates = {}
-        keep = gcmd.get_int("RAW", 1 if pc.keep_raw else 0, minval=0,
-                            maxval=1)
-        self.raw = RawStore() if keep else None
-        self.idex = None      # Idex on a printer with [dual_carriage]
 
     def info(self, msg):
         self.gcmd.respond_info(msg)   # also lands in klippy.log
@@ -553,7 +446,6 @@ class Runner:
         self.p_mode, self.p_total, self.p_done = mode, total, 0
         self.p_t0 = time.time()
         self.pc.clear_recent()
-        self.pc.set_live(None)        # a new run replaces the live view
 
     def progress(self, stepper, speed, sgn, **extra):
         """Announce the next point; a stop request (API
@@ -599,15 +491,11 @@ class Runner:
             raise self.gcmd.error("home all axes first (G28)")
         self.pc.check_not_printing(self.gcmd, allow=self.PRINT_OK)
         # the machine's own limits: never exceed them, restore them after
-        self.orig_limits = (st["max_accel"], st["minimum_cruise_ratio"])
+        self.orig_limits = (st["max_accel"], st["square_corner_velocity"])
         self.machine_accel = float(st["max_accel"])
         self.machine_velocity = float(st["max_velocity"])
         self.pc.idle()
-        # the angles between the motors of each group at the start (the
-        # report also keeps them at its end)
         self.temps_start = driver_temps(self.pc, self.names)
-        self.offsets_start = (self.pc.group_offsets()
-                              if hasattr(self.pc, "group_offsets") else None)
         self.pc.measure_fine_all()
         for n in self.names:
             why = self.pc.steppers[n].ref_problem()
@@ -618,65 +506,33 @@ class Runner:
                        [float(x) for x in st["axis_maximum"][:3]])
         self.center, self.z = self._center_z()
         self.motors = {}
-        try:
-            self.idex = idex.Idex.find(self.printer, self.toolhead)
-        except idex.IdexError as e:
-            raise self.gcmd.error(str(e))
-        if self.idex is not None:
-            self.idex.save()
-        self._fix_carriages()
-        gframes = self.pc.group_frames()
-        for g in self.groups:
-            n = g[0]
-            u, setup, isolated = self._vector(n, g)
+        for n in self.names:
+            u = self._motor_vector(n)
             chip_name, source = self._accel_chip(n, accel.motor_axis(u))
             if accel.ambiguous(source):
-                self.info("%s: accelerometer %s chosen alphabetically "
-                          "(%s) - set accel_chip_%s (panel: Settings) if "
-                          "that is not the one on the toolhead" % (
+                self.info("%s: accelerometer %s chosen by the order in the "
+                          "config (%s) - set accel_chip_%s in "
+                          "[phase_correction] if that is not the one on the "
+                          "part this motor moves" % (
                               n, chip_name, source, n.replace(" ", "_")))
             chip = self.printer.lookup_object(chip_name, None)
             if chip is None or not hasattr(chip, "start_internal_client"):
                 raise self.gcmd.error("accelerometer '%s' not found"
                                       % chip_name)
-            self._watch_mcu(chip)
-            frames = {}
-            for mb in g[1:]:
-                frame, rel = gframes[mb]
-                off = self.pc.group_offset(n, mb, rel)
-                if off is None:
-                    why = (self.pc.steppers[mb].ref_problem()
-                           or self.pc.steppers[n].ref_problem())
-                    raise self.gcmd.error("%s: no electrical angle "
-                                          "reference (%s)" % (mb, why))
-                frames[mb] = (frame, rel, off)
-            m = Motor(n, self.pc.steppers[n], u, chip_name, chip, g, frames)
-            m.isolated = isolated
-            self._place(m, setup)
+            m = Motor(n, self.pc.steppers[n], u, chip_name, chip)
+            m.center, m.limits = self.center, self.limits
             # requested accel is in motor mm/s^2; cap the toolhead accel of
             # the cruise at what the kinematics allow in this direction
-            # (max_accel; Kalico limited_corexy / limited_cartesian: per
-            # axis limits, and max_velocity as a motor speed limit)
             m.vlim, alim, limited = self.kin_limits(m)
             m.accel = min(self.accel, alim / m.un)
             self.motors[n] = m
-            self.info("%s: %s (%.3f, %.3f) per motor mm, "
-                      "accelerometer [%s], electrical period %.3f mm%s%s%s"
-                      % (m.label, "moves toolhead" if isolated else
-                         "does not turn alone - measured in joint moves, "
-                         "reference move", u[0], u[1], chip_name, m.period,
+            self.info("%s: moves the toolhead (%.3f, %.3f) mm per motor mm, "
+                      "accelerometer [%s], electrical period %.3f mm%s"
+                      % (n, u[0], u[1], chip_name, m.period,
                          ", accel limited to %.0f mm/s^2 by %s" % (
                              m.accel * m.un, "the kinematics' per-axis "
                              "limits" if limited else "max_accel")
-                         if m.accel < self.accel else "",
-                         "".join("; %s: %s frame, angle offset %.3f rad" % (
-                             mb, f[0], f[2]) for mb, f in frames.items()),
-                         "" if setup is None else
-                         "; measured with carriages %s (%s), centre %.1f,"
-                         "%.1f" % (idex.label(setup), ", ".join(
-                             "%s at %.1f" % kv for kv in sorted(
-                                 m.targets.items())), m.center[0],
-                             m.center[1])))
+                         if m.accel < self.accel else ""))
         self.accel_preflight()
 
     def accel_preflight(self):
@@ -719,8 +575,12 @@ class Runner:
         lo, hi = self.limits
         rt = self.printer.lookup_object("resonance_tester", None)
         point = None
-        if rt is not None and getattr(rt, "probe_points", None):
-            p = list(rt.probe_points[0])
+        # the K1 series Klipper keeps the probe points on the tester's
+        # VibrationPulseTest helper (rt.test), newer Klipper on the tester
+        points = getattr(rt, "probe_points", None) or \
+            getattr(getattr(rt, "test", None), "probe_points", None)
+        if points:
+            p = list(points[0])
             if not all(x == -1 for x in p):
                 point = p
         cx = self.gcmd.get_float("CENTER_X", None)
@@ -750,33 +610,6 @@ class Runner:
                         a, c, lo[i] + margin, hi[i] - margin))
         return np.array([cx, cy, z]), z
 
-    def _watch_mcu(self, chip):
-        """Count the disconnects of a non-critical accelerometer MCU
-        (Kalico) so that a stroke spanning one is refused (once per MCU
-        and klippy run: the handlers stay registered)."""
-        mcu = accel_mcu(chip)
-        if mcu is None:
-            return
-        drops = getattr(self.pc, "mcu_drops", None)
-        if drops is None:
-            drops = self.pc.mcu_drops = {}
-        name = mcu.get_name()
-        if name in drops:
-            return
-        drops[name] = 0
-
-        def bump(*args):
-            drops[name] += 1
-        for ev in ("disconnected", "reconnected"):
-            self.printer.register_event_handler(
-                "danger:non_critical_mcu_%s:%s" % (name, ev), bump)
-
-    def _drops(self, chip):
-        mcu = accel_mcu(chip)
-        if mcu is None:
-            return None
-        return (getattr(self.pc, "mcu_drops", {}) or {}).get(mcu.get_name())
-
     def _accel_chip(self, name, axis):
         """-> (chip, source); see accel.py for the order."""
         g = self.gcmd.get
@@ -787,109 +620,17 @@ class Runner:
         if not chip:
             raise self.gcmd.error(
                 "no accelerometer found - set accel_chip (or accel_chip_%s) "
-                "in [phase_correction], in the web panel's Settings, or "
-                "ACCEL_CHIP=" % name)
+                "in [phase_correction], or ACCEL_CHIP=" % name)
         return chip, source
 
-    def _fix_carriages(self):
-        """CARRIAGES=COPY: the carriage modes of the whole measurement, and
-        the motor rows in them (switched without moving, then restored;
-        enter() sets them for real)."""
-        kin = self.toolhead.get_kinematics()
-        if self.carriages is None:
-            self.rows = groups.kin_rows(kin.get_steppers(), self.center)
-            return
-        if self.isolate:
-            raise self.gcmd.error("CARRIAGES= is for JOINT=1 and VERIFY "
-                                  "MOVES=1")
-        if self.idex is None:
-            raise self.gcmd.error("CARRIAGES=: no [dual_carriage]")
-        if self.carriages != idex.COPY:
-            raise self.gcmd.error("CARRIAGES=COPY is the only choice")
-        self.fixed_setup = idex.copy_setup(self.idex.pairs(),
-                                           self.idex.order())
+    def _motor_vector(self, name):
+        """-> toolhead direction per motor mm (toolhead mm per 1 mm of
+        motor travel, all other motors fixed)."""
         try:
-            self.idex.modes(self.fixed_setup)
-            self.rows = groups.kin_rows(kin.get_steppers(), self.center)
-        finally:
-            self.idex.restore(move=False)
-        self.info("CARRIAGES=COPY: each move is read by one accelerometer "
-                  "(its reference motor's); motors that drive the other "
-                  "carriage are seen only through the frame (often 'weak'). "
-                  "A test mode - per-carriage calibration stays the "
-                  "standard on an IDEX")
-
-    def _vector(self, name, members):
-        """-> (toolhead direction per motor mm, IDEX setup or None,
-        isolated).  A joint run (isolate False) measures a motor that
-        cannot turn alone in X / Y moves (move_vector)."""
-        if self.isolate:
-            u, setup = self._motor_vector(name, members)
-            return u, setup, True
-        if self.fixed_setup is None and self.idex is None:
-            try:
-                return motor_vector(self.toolhead.get_kinematics(), name,
-                                    self.center, members), None, True
-            except NotAlone:
-                pass            # measured in joint moves below
-            except ValueError as e:
-                raise self.gcmd.error(str(e))
-        elif self.fixed_setup is None:
-            raise self.gcmd.error("on an IDEX, JOINT=1 and VERIFY MOVES=1 "
-                                  "need CARRIAGES=COPY")
-        try:
-            return move_vector(self.rows, name), self.fixed_setup, False
+            return motor_vector(self.toolhead.get_kinematics(), name,
+                                self.center)
         except ValueError as e:
             raise self.gcmd.error(str(e))
-
-    def _motor_vector(self, name, members=None):
-        """-> (toolhead direction per motor mm, IDEX setup or None).  On an
-        IDEX the carriage modes are tried (without moving) until the motor
-        turns alone; the saved modes are back afterwards."""
-        kin = self.toolhead.get_kinematics()
-        if self.idex is None:
-            try:
-                return motor_vector(kin, name, self.center, members), None
-            except ValueError as e:
-                if isinstance(e, NotAlone):
-                    raise self.gcmd.error(
-                        "%s. On this machine motors only turn together "
-                        "(e.g. a four-motor hybrid CoreXY): calibrate with "
-                        "PHASE_CORRECTION_CALIBRATE JOINT=1 POSITIONS=2, "
-                        "verify with PHASE_CORRECTION_VERIFY MOVES=1"
-                        % e)
-                raise self.gcmd.error(str(e))
-        why = []
-        try:
-            for setup in idex.candidates(self.idex.pairs()):
-                self.idex.modes(setup)
-                try:
-                    return (motor_vector(kin, name, self.center, members),
-                            setup)
-                except ValueError as e:
-                    why.append("%s: %s" % (idex.label(setup), e))
-        finally:
-            self.idex.restore(move=False)
-        raise self.gcmd.error("%s cannot move on its own in any carriage "
-                              "mode (%s)" % (name, "; ".join(why)))
-
-    def _place(self, m, setup):
-        """Centre and range of motor m (and the carriage positions on an
-        IDEX)."""
-        if setup is None:
-            m.center, m.limits = self.center, self.limits
-            return
-        try:
-            pos, axes = self.idex.plan(setup, self.center,
-                                       self.cfg["margin"])
-        except idex.IdexError as e:
-            raise self.gcmd.error("%s: %s" % (m.label, e))
-        c = np.array(self.center, dtype=float)
-        lo, hi = list(self.limits[0]), list(self.limits[1])
-        for axis, (x, (a, b)) in axes.items():
-            c[axis], lo[axis], hi[axis] = x, a, b
-        m.center, m.limits = c, (lo, hi)
-        m.setup, m.targets = setup, pos
 
     def kin_limits(self, m):
         """(toolhead speed, toolhead accel, limited) the kinematics allow
@@ -964,46 +705,17 @@ class Runner:
 
     def begin(self):
         self.travel_accel = min(5000.0, self.machine_accel)
-        self.toolhead.set_max_velocities(None, self.travel_accel, None, 0.0)
+        self.pc.set_limits(self.travel_accel, 0.0)
         self.toolhead.manual_move([None, None, self.z], 10.0)
-        if self.idex is None:
-            self.toolhead.manual_move([float(self.center[0]),
-                                       float(self.center[1]), None],
-                                      self.travel_speed)
-
-    def enter(self, m):
-        """IDEX: carriages to motor m's mode and positions, toolhead to its
-        centre (strokes then start there).  Nothing to do otherwise."""
-        if self.idex is None or m.setup is None:
-            return
-        self.center, self.limits = m.center, m.limits
-        if self.idex.now is None or \
-                idex.label(self.idex.now) != idex.label(m.setup):
-            self.idex.go(m.setup, m.targets, self.travel_speed)
-        self.toolhead.manual_move([float(m.center[0]), float(m.center[1]),
-                                   None], self.travel_speed)
+        self.toolhead.manual_move([float(self.center[0]),
+                                   float(self.center[1]), None],
+                                  self.travel_speed)
 
     def end(self):
         try:
             self.toolhead.wait_moves()
-            if self.idex is not None:
-                # the carriages back where they were, in their old modes;
-                # not when a cleanup step failed to restore a driver (MSLUT)
-                # or the tables: then nothing more moves
-                # ... or a motor was moved alone and its place is not
-                # confirmed (SPLIT=1, split_calibrate.Shifter)
-                broken = getattr(self.pc, "broken", None) or getattr(
-                    self, "hold_carriages", None)
-                if broken:
-                    self.idex.restore(move=False)
-                    self.info("carriages NOT moved back (%s); their modes "
-                              "are restored" % broken)
-                else:
-                    self.idex.restore(move=True, speed=self.travel_speed)
-                self.toolhead.wait_moves()
         finally:
-            self.toolhead.set_max_velocities(None, self.orig_limits[0], None,
-                                             self.orig_limits[1])
+            self.pc.set_limits(self.orig_limits[0], self.orig_limits[1])
 
     @staticmethod
     def cleanup(steps, raising):
@@ -1021,80 +733,36 @@ class Runner:
         if first is not None and raising:
             raise first
 
-    def reseed(self, m, start, sgn, span):
-        """Move motor m from start over span (toolhead mm along its
-        direction) and back: more than a whole electrical period, so the
-        driver passes MSCNT 0 and reloads START_SIN / START_SIN90 (after a
-        table write the coil currents are off until then).  A dwell at
-        each end lets a shaped move reach its endpoint (input shaping
-        smooths a short reversing move below its nominal length)."""
-        th, u = self.toolhead, m.u[:2]
-        p = start + u * sgn * span
-        for q in (start, p, start):
-            th.manual_move([float(q[0]), float(q[1]), None],
-                           self.travel_speed)
-            th.dwell(SETTLE_TRAVEL)
-        th.wait_moves()
-        unseeded = getattr(self.pc, "lut_unseeded", None)
-        if unseeded:
-            unseeded.difference_update(m.members)
-
-    def reseed_restored(self, m):
-        """After restoring a motor's table at the end of a measurement:
-        pass MSCNT 0 around the centre, so the original currents are back
-        before the printer is handed over."""
-        span = min(CROSS_PERIODS * m.period,
-                   getattr(self, "last_delta", 0.0) / 2.0)
-        if span <= 0:
-            return
-        c = self.center[:2]
-        self.reseed(m, c - m.u[:2] * span / 2.0, 1, span)
-
     def cruise(self, m, v, sgn, delta, tag=None):
         """Constant speed cruise of motor m at v (motor mm/s).  tag: what
-        the caller measured (kept with the raw data, RAW=1)."""
+        the caller measured (kept with every run of the report)."""
         u = m.u[:2]
         un = m.un
         c = self.center[:2]
         s0 = c - u * sgn * delta / 2.0
         s1 = c + u * sgn * delta / 2.0
         th = self.toolhead
-        self.last_delta = delta
-        unseeded = getattr(self.pc, "lut_unseeded", None)
-        if unseeded and unseeded & set(m.members):
-            # a rewritten table: pass MSCNT 0 inside this stroke first
-            self.reseed(m, s0, sgn, min(delta, CROSS_PERIODS * m.period))
         # no travel when the toolhead is already there (the previous stroke
         # ended at this start: + and - points measured in turn)
         th.manual_move([float(s0[0]), float(s0[1]), None], self.travel_speed)
         th.dwell(SETTLE_TRAVEL)
         th.wait_moves()
         tx0 = self.tx_bytes(m)
-        mcu, drops0 = accel_mcu(m.chip), self._drops(m.chip)
-        if mcu is not None and mcu_down(mcu):
-            raise self.gcmd.error("the MCU of [%s] (%s) is disconnected"
-                                  % (m.chip_name, mcu.get_name()))
         client = m.chip.start_internal_client()
         cs, stop_cs = self.poll_current(m)
         try:
             try:
                 th.dwell(SETTLE_PRE)
-                th.set_max_velocities(None, m.accel * un, None, None)
+                self.pc.set_limits(m.accel * un)
                 th.manual_move([float(s1[0]), float(s1[1]), None], v * un)
                 th.dwell(SETTLE_POST)
             finally:
                 client.finish_measurements()
-                th.set_max_velocities(None, self.travel_accel, None, None)
+                self.pc.set_limits(self.travel_accel)
             th.wait_moves()
         finally:
             stop_cs()
         tx1 = self.tx_bytes(m)
-        if mcu is not None and (mcu_down(mcu)
-                                or self._drops(m.chip) != drops0):
-            raise self.gcmd.error(
-                "the MCU of [%s] (%s) disconnected during the stroke - its "
-                "data is not usable; run again once it is back"
-                % (m.chip_name, mcu.get_name()))
         samples = client.get_samples()
         if not samples or len(samples) < 50:
             raise self.gcmd.error("no accelerometer samples from [%s]"
@@ -1117,13 +785,6 @@ class Runner:
         cap.tx_bytes = (tx1 - tx0) if tx0 is not None and tx1 is not None \
             else None
         m.fs = cap.fs
-        if self.raw is not None:
-            self.raw.add({"stepper": m.name, "members": m.members,
-                          "speed": v, "dir": sgn,
-                          "u": [float(x) for x in m.u],
-                          "period_mm": m.period, "chip": m.chip_name,
-                          "fs": cap.fs, "tag": tag or {}},
-                         t, cap.xyz, theta, pos)
         return cap
 
     def poll_current(self, m):
@@ -1209,7 +870,7 @@ class Runner:
         return self._warn(
             "note: the driver reported stealthChop while measuring: %s. "
             "The motor error differs between stealthChop and spreadCycle; "
-            "see docs/troubleshooting.md (stealthChop)" % "; ".join(
+            "see README, Chopper mode" % "; ".join(
                 "%s at %s mm/s" % (n, ", ".join("%g" % v for v in sorted(vs)))
                 for n, vs in seen))
 
@@ -1238,7 +899,7 @@ class Runner:
             return None
         return self._warn("note: CoolStep lowered the coil current while measuring: "
                 "CS_ACTUAL %s. The motor error changes with the current; "
-                "see docs/troubleshooting.md (CoolStep)" % "; ".join(low))
+                "CoolStep off is driver_SEMIN unset" % "; ".join(low))
 
     def tx_bytes(self, m):
         """Bytes sent to the motor's MCU so far, from the MCU's serial
@@ -1359,8 +1020,8 @@ class Runner:
                 "WARNING: %s: the motor harmonics are %s (%d strokes "
                 "without correction). The accelerometer's axes_map "
                 "of [%s] may be wrong, which makes the measurement see the "
-                "wrong direction - check it (docs/troubleshooting.md, "
-                "axes check) and calibrate again" % (
+                "wrong direction - check axes_map of the accelerometer "
+                "(stock K1: x,-z,y) and calibrate again" % (
                     n, " and ".join(what), r["points"], m.chip_name))
         return self._warn("\n".join(lines)) if lines else None
 
@@ -1383,7 +1044,7 @@ class Runner:
                 "Klipper restarts, PHASE_CORRECTION_SAVE retries)" % e
 
     def _warn(self, note):
-        """A note of the run, also kept for the panels (last_run)."""
+        """A note of the run, also kept for the status (last_run)."""
         if note not in self.pc.run_warnings:
             self.pc.run_warnings.append(note)
         return note
@@ -1412,7 +1073,7 @@ class Runner:
             raise self.gcmd.error(
                 "%s: no usable calibration speed - all %d speeds skipped, "
                 "the lowest one (%.0f mm/s) because: %s. Fix: %s "
-                "(docs/troubleshooting.md)" % (
+                "(README, Use)" % (
                     m.name, len(speeds), speeds[0] if speeds else 0, first,
                     hint))
         return out
@@ -1437,30 +1098,12 @@ class Runner:
         # (restored by then), so a panel can tell whether a report belongs
         # to the tables in use (status tables_id)
         data.setdefault("tables_id", self.pc.tables_ids())
-        offsets = getattr(self.pc, "group_offsets", None)
-        end = offsets() if offsets is not None else None
-        if end or getattr(self, "offsets_start", None):
-            data.setdefault("group_offsets", {
-                "start": getattr(self, "offsets_start", None), "end": end})
         # driver die temperatures (TMC2240 and others that report one):
         # context for drift between sessions
         t_end = driver_temps(self.pc, getattr(self, "names", []))
         if t_end or getattr(self, "temps_start", None):
             data.setdefault("driver_temp_c", {
                 "start": getattr(self, "temps_start", None), "end": t_end})
-        if self.raw is not None and self.raw.cruises:
-            raw_path = os.path.join(self.pc.results_dir, "raw-%s-%s.npz"
-                                    % (prefix, self.session))
-            try:
-                # in a thread: compressing it in the reactor stalls klippy
-                # for seconds (MCU clock sync lost -> "Timer too close")
-                self.raw.write(raw_path, prefix, self.session, data["meta"],
-                               background=True)
-                data["raw"] = {"file": os.path.basename(raw_path),
-                               "strokes": len(self.raw.cruises),
-                               "truncated": self.raw.truncated}
-            except OSError as e:
-                self.info("raw data NOT WRITTEN (%s)" % e)
         tmp = path + ".tmp"
         try:
             with open(tmp, "w") as f:
@@ -1475,6 +1118,5 @@ class Runner:
                 pass
             raise self.gcmd.error("cannot write report %s: %s" % (path, e))
         self.pc.last_report = os.path.basename(path)
-        plot(path)
         return path
 

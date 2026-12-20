@@ -21,22 +21,17 @@ except ImportError:
     np = None
 
 if np is not None:
-    (_, _, _, _, _, _, _, measure, _, _, calibrate) = load(
-        "accel", "groups", "mslut", "actuators", "raw", "speeds", "plots",
-        "measure", "metrics", "models", "calibrate")
+    calibrate = load("calibrate")
 
 HS = [1, 2, 4, 8]
 V = 40.0
 
 
 class M:
-    name, period, members = "stepper_x", 0.8, ["stepper_x"]
+    name, period = "stepper_x", 0.8
 
     def measurable(self, h, v):
         return True
-
-    def member_cs(self, name, cs):
-        return cs
 
 
 class Pc:
@@ -51,17 +46,17 @@ class Pc:
 
 def plant(sgn):
     # per direction its own error and response (all harmonics linear)
-    rng = np.random.default_rng(7 if sgn > 0 else 11)
-    err = {h: cmath.rect(0.004 + 0.006 * rng.random(), 6.28 * rng.random())
+    rng = np.random.RandomState(7 if sgn > 0 else 11)
+    err = {h: cmath.rect(0.004 + 0.006 * rng.random_sample(), 6.28 * rng.random_sample())
            for h in HS}
-    G = {h: cmath.rect(3000 + 2000 * rng.random(), 6.28 * rng.random())
+    G = {h: cmath.rect(3000 + 2000 * rng.random_sample(), 6.28 * rng.random_sample())
          for h in HS}
     return lambda cs: {h: G[h] * (err[h] + cs.get(h, 0j)) for h in HS}, err
 
 
 def make():
     cal = calibrate.Calibration.__new__(calibrate.Calibration)
-    cal.pc, cal.hs, cal.axes3d = Pc(), list(HS), False
+    cal.pc, cal.hs = Pc(), list(HS)
     cal.lines = []
     cal.info = cal.lines.append
     cal.order = []
